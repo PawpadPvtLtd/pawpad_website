@@ -48,8 +48,9 @@ function caldav_request(string $method, string $url, string $body = '', array $h
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_USERPWD => $s['user'] . ':' . $s['password'],
         CURLOPT_HTTPAUTH => CURLAUTH_BASIC,
-        CURLOPT_CONNECTTIMEOUT => 8,
-        CURLOPT_TIMEOUT => 15,
+        // Kept well under the admin panel's 30 s, so a slow calendar gives a clear message.
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 10,
         CURLOPT_HTTPHEADER => $headers,
         CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_SSL_VERIFYHOST => 2,
