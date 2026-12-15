@@ -93,9 +93,21 @@
   <!-- blog:start -->
   <url>
     <loc>https://pawpad.in/blog.html</loc>
-    <lastmod>2026-11-23</lastmod>
+    <lastmod>2026-12-14</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://pawpad.in/blog/dog-tired-after-grooming.html</loc>
+    <lastmod>2026-12-14</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.6</priority>
+  </url>
+  <url>
+    <loc>https://pawpad.in/blog/dog-boarding-first-night.html</loc>
+    <lastmod>2026-12-14</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.6</priority>
   </url>
   <url>
     <loc>https://pawpad.in/blog/schnauzer-hand-stripping-bengaluru.html</loc>
