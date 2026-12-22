@@ -30,7 +30,8 @@ of the service online when they book.
   The link is **not sent automatically**. On the booking row, next to Make invoice, use
   **Email Payment Link** (Razorpay emails it; if the booking has no email you're asked for one
   and it goes from info@), **Send on WhatsApp** or **Copy link**. The time is held for **2 hours**
-  (never past the first appointment). Once paid, the booking is confirmed: calendar event, and
+  (never past the first appointment). The buttons sit in a "Waiting for payment" strip under the
+  booking's rows; the email comes from info@pawpad.in with the link and each pet. Once paid, the booking is confirmed: calendar event, and
   email if there is an address.
 - **Paid but still showing as unpaid?** Today's Closing asks Razorpay directly whenever it
   opens, and **Check payment** on the row asks again. A walk-in that pays after its time was

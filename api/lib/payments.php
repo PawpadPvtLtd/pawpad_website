@@ -345,9 +345,9 @@ function sync_day_link_payments(string $date): void
 }
 
 /**
- * Staff: email a booking's payment link to the customer again. Razorpay sends it when the
- * link has the customer's email; otherwise (or if Razorpay refuses) it goes from info@.
- * An email typed here is also saved on the booking.
+ * Staff: email a booking's payment link to the customer ("Email Payment Link"). It goes from
+ * info@pawpad.in (Pawpad's name, delivered like the booking emails) and contains the Razorpay
+ * link, the amount and each pet. An email typed here is also saved on the booking.
  */
 function resend_payment_link(array $admin, array $input): array
 {
@@ -368,27 +368,29 @@ function resend_payment_link(array $admin, array $input): array
         json_error('Please enter the customer\'s email address.');
     }
     if ($email !== $row['customer_email']) {
-        db()->prepare('UPDATE bookings SET customer_email = ? WHERE ref = ? AND slot_date = ?')->execute([$email, $row['ref'], $row['slot_date']]);
+        db()->prepare('UPDATE bookings SET customer_email = ? WHERE payment_ref = ?')->execute([$email, $p['id']]);
     }
-    $via = 'Razorpay';
-    $r = $email === $row['customer_email']
-        ? razorpay_request('POST', '/v1/payment_links/' . rawurlencode((string) $p['razorpay_id']) . '/notify_by/email')
-        : ['status' => 0];
-    if ($r['status'] < 200 || $r['status'] >= 300) {
-        $via = 'info@pawpad.in';
-        $until = (new DateTimeImmutable((string) $p['hold_until'], new DateTimeZone('UTC')))->setTimezone(studio_tz());
-        $mail = send_mail('info', $email, (string) $row['customer_name'], 'Your Pawpad payment link (' . $row['ref'] . ')',
-            'Dear ' . $row['customer_name'] . ",\n\nPlease pay " . inr((float) $p['amount']) . ' to confirm your Pawpad booking ' . $row['ref']
-            . ' on ' . friendly_slot($row['slot_date'], $row['slot_time']) . ":\n\n" . $p['link_url'] . "\n\n"
-            . 'The link is valid until ' . $until->format('g:i A, j M') . ".\n\n"
-            . 'For any questions, WhatsApp us on ' . STUDIO_WHATSAPP . ".\n\nWarm regards,\nPawpad Grooming Studio\nhttps://pawpad.in\n");
-        if (!$mail['sent']) {
-            json_error('The email could not be sent: ' . $mail['error'], 502);
-        }
+    $stmt = db()->prepare('SELECT * FROM bookings WHERE payment_ref = ? ORDER BY slot_date, slot_time, id');
+    $stmt->execute([$p['id']]);
+    $lines = [];
+    foreach ($stmt->fetchAll() as $b) {
+        $pet = json_decode((string) $b['pet'], true) ?: [];
+        $lines[] = '• ' . friendly_slot($b['slot_date'], $b['slot_time']) . ' — ' . (($pet['name'] ?? '') !== '' ? $pet['name'] . ' — ' : '')
+            . $b['service_title'] . ' (' . inr((float) $b['deposit']) . ')';
+    }
+    $until = (new DateTimeImmutable((string) $p['hold_until'], new DateTimeZone('UTC')))->setTimezone(studio_tz());
+    $mail = send_mail('info', $email, (string) $row['customer_name'], 'Please pay ' . inr((float) $p['amount']) . ' for your Pawpad booking (' . $row['ref'] . ')',
+        'Dear ' . $row['customer_name'] . ",\n\nThank you for booking with Pawpad! To confirm your booking " . $row['ref'] . ', please pay '
+        . inr((float) $p['amount']) . " online (secure Razorpay payment):\n\n" . $p['link_url'] . "\n\n"
+        . implode("\n", $lines) . "\n\n"
+        . 'The link is valid until ' . $until->format('g:i A, j M') . ". Any extras decided at the studio are paid there.\n\n"
+        . 'For any questions, WhatsApp us on ' . STUDIO_WHATSAPP . ".\n\nWarm regards,\nPawpad Grooming Studio\nhttps://pawpad.in\n");
+    if (!$mail['sent']) {
+        json_error('The email could not be sent: ' . $mail['error'], 502);
     }
     db()->prepare('UPDATE bookings SET admin_log = ? WHERE id = ?')
-        ->execute([booking_log_entry($row, $admin, 'Payment link emailed to ' . $email . ' (by ' . $via . ').'), $row['id']]);
-    return ['sentTo' => $email, 'via' => $via];
+        ->execute([booking_log_entry($row, $admin, 'Payment link emailed to ' . $email . '.'), $row['id']]);
+    return ['sentTo' => $email, 'via' => 'info@pawpad.in'];
 }
 
 // ---------------------------------------------------------------------------
