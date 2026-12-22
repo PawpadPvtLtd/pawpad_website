@@ -191,7 +191,12 @@ try {
             break;
         case 'closing_day':
             require_role(STAFF_ROLES);
+            // Payment links of the day that still look unpaid are checked with Razorpay first.
+            sync_day_link_payments(closing_date($input, true)->format('Y-m-d'));
             send_json(['ok' => true] + closing_day($input));
+            break;
+        case 'resend_payment_link':
+            send_json(['ok' => true] + resend_payment_link(require_role(STAFF_ROLES), $input));
             break;
         case 'save_closing':
             send_json(['ok' => true] + save_closing(require_role(STAFF_ROLES), $input));

@@ -59,8 +59,19 @@ function closing_rows(string $date): array
         $invoices[(int) $r['booking_id']] = ['id' => (int) $r['id'], 'number' => $r['number'], 'emailStatus' => $r['email_status'], 'revision' => (int) $r['revision'],
             'review' => $r['w_status'] !== null ? ['status' => $r['w_status'], 'reason' => $r['w_reason'], 'error' => $r['w_error']] : null];
     }
-    return array_map(function (array $row) use ($invoices): array {
+    // The payment link of walk-in / phone bookings, so its buttons can show on the row.
+    $payments = [];
+    $refs = array_values(array_unique(array_filter(array_map('intval', array_column($rows, 'payment_ref')))));
+    if ($refs) {
+        $stmt = db()->prepare('SELECT * FROM payments WHERE id IN (' . implode(',', array_fill(0, count($refs), '?')) . ')');
+        $stmt->execute($refs);
+        foreach ($stmt->fetchAll() as $p) {
+            $payments[(int) $p['id']] = deposit_payment_to_array($p);
+        }
+    }
+    return array_map(function (array $row) use ($invoices, $payments): array {
         $b = booking_to_array($row);
+        $b['payment'] = $payments[(int) ($row['payment_ref'] ?? 0)] ?? null;
         $b['invoice'] = $invoices[(int) $row['id']] ?? null;
         $saved = $row['c_updated_at'] !== null;
         $b['closing'] = [
@@ -260,10 +271,6 @@ function add_walkin(array $admin, array $input): array
 {
     $day = closing_date($input, true);
     $date = $day->format('Y-m-d');
-    $time = (string) ($input['time'] ?? '');
-    if (!valid_hm($time)) {
-        json_error('Please choose the time.');
-    }
     $name = clean_text($input['customerName'] ?? '', 255);
     $phone = clean_text($input['phone'] ?? '', 60);
     $email = clean_text($input['email'] ?? '', 255);
@@ -273,17 +280,36 @@ function add_walkin(array $admin, array $input): array
     if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
         json_error('The email address doesn\'t look right.');
     }
-    $serviceTitle = clean_text($input['serviceTitle'] ?? '', 255) ?: 'Grooming';
-    $serviceId = substr(strtolower(preg_replace('/[^A-Za-z0-9-]/', '', (string) ($input['serviceId'] ?? ''))), 0, 60) ?: 'grooming-unspecified';
-    $petType = clean_text($input['petType'] ?? '', 10);
-    $pet = clean_pet(['name' => $input['petName'] ?? '', 'type' => $petType, 'breed' => $input['breed'] ?? '']);
-    $matted = !empty($input['matted']) && $serviceId !== MATTED_SERVICE;
-    $amount = null;
-    if (($input['amount'] ?? '') !== '' && ($input['amount'] ?? null) !== null) {
-        $amount = parse_amount($input['amount']);
-        if ($amount === null) {
-            json_error('The amount must be a number, for example 1500.');
+    // One or more pets, each with its own service and start time (older clients send one pet's fields).
+    $rawPets = is_array($input['pets'] ?? null) && $input['pets'] ? array_values($input['pets']) : [$input];
+    if (count($rawPets) > 10) {
+        json_error('Please add at most 10 pets at a time.');
+    }
+    $pets = [];
+    foreach ($rawPets as $n => $rp) {
+        if (!is_array($rp)) {
+            json_error('Pet ' . ($n + 1) . ' is not filled in correctly.');
         }
+        $time = (string) ($rp['time'] ?? '');
+        if (!valid_hm($time)) {
+            json_error(count($rawPets) > 1 ? 'Please choose the time for pet ' . ($n + 1) . '.' : 'Please choose the time.');
+        }
+        $serviceId = substr(strtolower(preg_replace('/[^A-Za-z0-9-]/', '', (string) ($rp['serviceId'] ?? ''))), 0, 60) ?: 'grooming-unspecified';
+        $amount = null;
+        if (($rp['amount'] ?? '') !== '' && ($rp['amount'] ?? null) !== null) {
+            $amount = parse_amount($rp['amount']);
+            if ($amount === null) {
+                json_error('The amount' . (count($rawPets) > 1 ? ' for pet ' . ($n + 1) : '') . ' must be a number, for example 1500.');
+            }
+        }
+        $pets[] = [
+            'time' => $time,
+            'serviceId' => $serviceId,
+            'serviceTitle' => clean_text($rp['serviceTitle'] ?? '', 255) ?: 'Grooming',
+            'pet' => clean_pet(['name' => $rp['petName'] ?? '', 'type' => clean_text($rp['petType'] ?? '', 10), 'breed' => $rp['breed'] ?? '']),
+            'matted' => !empty($rp['matted']) && $serviceId !== MATTED_SERVICE,
+            'amount' => $amount,
+        ];
     }
     $mode = (string) ($input['mode'] ?? '');
     if ($mode !== '' && !isset(closing_modes()[$mode])) {
@@ -300,14 +326,19 @@ function add_walkin(array $admin, array $input): array
     $past = $day < studio_today();
     // Earlier days are only recorded for the closing: no clash check.
     $force = !empty($input['force']) || $past;
-    // Phone / WhatsApp bookings: a Razorpay payment link for the full price; the time is held until it is paid.
+    // Phone / WhatsApp bookings: one Razorpay payment link for the full price of every pet;
+    // the times are held until it is paid.
     $depositLink = !empty($input['depositLink']) && deposits_active() && !$past && $status === '';
     if ($depositLink && $phone === '' && $email === '') {
         json_error('To send a payment link, please enter the customer\'s phone number or email.');
     }
-    $deposit = $depositLink ? deposit_for($amount ?? server_service_price($serviceId)) : null;
-    if ($depositLink && $deposit === null) {
-        json_error('Please choose the service or type the amount, so the payment link can be made for the full price.');
+    $total = 0.0;
+    foreach ($pets as $n => $pt) {
+        $pets[$n]['deposit'] = $depositLink ? deposit_for($pt['amount'] ?? server_service_price($pt['serviceId'])) : null;
+        if ($depositLink && $pets[$n]['deposit'] === null) {
+            json_error('Please choose the service or type the amount' . (count($pets) > 1 ? ' for pet ' . ($n + 1) : '') . ', so the payment link can be made for the full price.');
+        }
+        $total += (float) $pets[$n]['deposit'];
     }
 
     // Calendar events added by hand (read fresh). If it can't be read, the team's time is still checked.
@@ -320,30 +351,46 @@ function add_walkin(array $admin, array $input): array
         $pdo->beginTransaction();
         try {
             lock_schedule_day($pdo, $date);
-            $schedule = day_schedules([$date], true, $calendar['ok'] ? $calendar : ['ok' => true, 'busy' => []])[$date];
-            $fit = fit_booking($schedule, $serviceId, $matted, hm_to_min($time), $force);
-            if ($fit['segments'] === null) {
-                $pdo->rollBack();
-                send_clash($fit['clash']);
-            }
             $ref = 'PAW-' . str_pad((string) next_sequence($pdo, '#GROOMING'), 4, '0', STR_PAD_LEFT);
-            $logText = 'Walk-in / phone booking added from the daily closing.'
-                . ($fit['clash'] !== '' && !$past ? ' Booked despite a clash: ' . $fit['clash'] . '.' : '');
-            $log = json_encode([['date' => to_iso($now), 'by' => $admin['email'], 'text' => $logText]], JSON_UNESCAPED_UNICODE);
-            $pdo->prepare(
-                'INSERT INTO bookings (ref, slot_date, slot_time, status, service_id, service_title, pet, customer_name,
-                    customer_email, customer_phone, customer_area, contact_method, notes, created_at, price, source, admin_log, email_status, matted, deposit, deposit_status, whatsapp_optin)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-            )->execute([$ref, $date, $time, $depositLink ? 'pending' : 'booked', $serviceId, $serviceTitle, json_encode($pet, JSON_UNESCAPED_UNICODE),
-                $name, $email, $phone, '', 'walk-in', $notes, $now, $amount, 'walkin', $log, $email !== '' && $depositLink ? 'pending' : 'not_needed', $matted ? 1 : 0,
-                $deposit, $depositLink ? 'awaiting' : '', !empty($input['whatsappOptIn']) ? 1 : 0]);
-            $id = (int) $pdo->lastInsertId();
-            save_segments($pdo, $id, $date, $fit['segments']);
-            // With a payment link, the price is paid online: the closing shows only what is left (extras).
-            $closingAmount = $depositLink ? null : $amount;
-            if ($status !== '' || $closingAmount !== null || $mode !== '') {
-                $pdo->prepare('INSERT INTO booking_closing (booking_id, status, amount, mode, reference, note, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-                    ->execute([$id, $status, $closingAmount, $mode, clean_text($input['reference'] ?? '', 120), '', $admin['email'], $now]);
+            $ids = [];
+            $clashes = [];
+            $warnings = [];
+            foreach ($pets as $n => $pt) {
+                // Read again for each pet, so the pets added just before are counted too.
+                $schedule = day_schedules([$date], true, $calendar['ok'] ? $calendar : ['ok' => true, 'busy' => []])[$date];
+                $fit = fit_booking($schedule, $pt['serviceId'], $pt['matted'], hm_to_min($pt['time']), $force);
+                $who = count($pets) > 1 ? ($pt['pet']['name'] !== '' ? $pt['pet']['name'] : 'pet ' . ($n + 1)) . ': ' : '';
+                if ($fit['segments'] === null) {
+                    $pdo->rollBack();
+                    send_clash($who . $fit['clash']);
+                }
+                if ($fit['clash'] !== '' && !$past) {
+                    $clashes[] = $who . $fit['clash'];
+                }
+                if ($fit['warning'] !== '') {
+                    $warnings[] = $who . $fit['warning'];
+                }
+                $logText = 'Walk-in / phone booking added from the daily closing.'
+                    . ($fit['clash'] !== '' && !$past ? ' Booked despite a clash: ' . $fit['clash'] . '.' : '');
+                $log = json_encode([['date' => to_iso($now), 'by' => $admin['email'], 'text' => $logText]], JSON_UNESCAPED_UNICODE);
+                $pdo->prepare(
+                    'INSERT INTO bookings (ref, slot_date, slot_time, status, service_id, service_title, pet, customer_name,
+                        customer_email, customer_phone, customer_area, contact_method, notes, created_at, price, source, admin_log, email_status, matted, deposit, deposit_status, whatsapp_optin)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                )->execute([$ref, $date, $pt['time'], $depositLink ? 'pending' : 'booked', $pt['serviceId'], $pt['serviceTitle'], json_encode($pt['pet'], JSON_UNESCAPED_UNICODE),
+                    $name, $email, $phone, '', 'walk-in', $notes, $now, $pt['amount'], 'walkin', $log, $email !== '' && $depositLink ? 'pending' : 'not_needed', $pt['matted'] ? 1 : 0,
+                    $pt['deposit'], $depositLink ? 'awaiting' : '', !empty($input['whatsappOptIn']) ? 1 : 0]);
+                $id = (int) $pdo->lastInsertId();
+                save_segments($pdo, $id, $date, $fit['segments']);
+                $pets[$n]['id'] = $id;
+                $pets[$n]['segments'] = $fit['segments'];
+                $ids[] = $id;
+                // With a payment link, the price is paid online: the closing shows only what is left (extras).
+                $closingAmount = $depositLink ? null : $pt['amount'];
+                if ($status !== '' || $closingAmount !== null || $mode !== '') {
+                    $pdo->prepare('INSERT INTO booking_closing (booking_id, status, amount, mode, reference, note, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+                        ->execute([$id, $status, $closingAmount, $mode, clean_text($input['reference'] ?? '', 120), '', $admin['email'], $now]);
+                }
             }
             $pdo->commit();
             break;
@@ -358,59 +405,74 @@ function add_walkin(array $admin, array $input): array
             throw $e;
         }
     }
+    $warning = trim(($clashes ? 'Booked despite a clash: ' . implode('; ', $clashes) . '. ' : '') . implode(' ', $warnings));
+    $first = $pets[0];
+    $petNames = implode(', ', array_filter(array_map(function (array $pt): string {
+        return $pt['pet']['name'];
+    }, $pets)));
+    $what = count($pets) > 1 ? count($pets) . ' pets' . ($petNames !== '' ? ' (' . $petNames . ')' : '') : $first['serviceTitle'];
 
-    $link = null;
     if ($depositLink) {
-        // Valid 2 hours (never past the appointment, never under Razorpay's 15-minute minimum).
+        // Valid 2 hours (never past the first appointment, never under Razorpay's 15-minute minimum).
         $nowTs = time();
-        $expiresTs = max($nowTs + 16 * 60, min($nowTs + (int) round(deposit_link_hours() * 3600), slot_start($date, $time)->getTimestamp()));
+        $startTs = min(array_map(function (array $pt) use ($date): int {
+            return slot_start($date, $pt['time'])->getTimestamp();
+        }, $pets));
+        $expiresTs = max($nowTs + 16 * 60, min($nowTs + (int) round(deposit_link_hours() * 3600), $startTs));
         $expires = (new DateTimeImmutable('@' . $expiresTs))->setTimezone(studio_tz());
-        $link = create_razorpay_link((float) $deposit, 'Pawpad booking ' . $ref . ' (' . $serviceTitle . ', ' . friendly_slot($date, $time) . ')',
-            ['name' => $name, 'phone' => $phone, 'email' => $email], $expires, $ref, ['ref' => $ref, 'purpose' => 'grooming']);
+        $link = create_razorpay_link($total, 'Pawpad booking ' . $ref . ' (' . $what . ', ' . friendly_slot($date, $first['time']) . ')',
+            ['name' => $name, 'phone' => $phone, 'email' => $email], $expires, $ref, ['ref' => $ref, 'purpose' => 'grooming'], false);
         if ($link) {
-            $paymentRow = new_payment('link', 'grooming', $link['id'], $ref, (float) $deposit, $expires, $link['url']);
-            $pdo->prepare('UPDATE bookings SET payment_ref = ? WHERE id = ?')->execute([$paymentRow, $id]);
-            // The calendar event and confirmation follow when the payment is made.
+            $paymentRow = new_payment('link', 'grooming', $link['id'], $ref, $total, $expires, $link['url']);
+            $pdo->prepare('UPDATE bookings SET payment_ref = ? WHERE id IN (' . implode(',', array_map('intval', $ids)) . ')')->execute([$paymentRow]);
+            // The calendar events and confirmation follow when the payment is made.
             return closing_day(['date' => $date]) + [
-                'added' => ['id' => $id, 'ref' => $ref],
+                'added' => ['id' => $ids[0], 'ids' => $ids, 'ref' => $ref],
                 'slotBlocked' => true,
                 'calendarSynced' => false,
-                'warning' => trim(($fit['clash'] !== '' ? 'Booked despite a clash: ' . $fit['clash'] . '. ' : '') . $fit['warning']),
+                'warning' => $warning,
                 'invoiceNotice' => '',
-                'depositLink' => ['url' => $link['url'], 'amount' => (float) $deposit, 'expires' => $expires->format('g:i A, j M'), 'phone' => $phone,
-                    'message' => 'Hi ' . $name . ', please pay ' . inr((float) $deposit) . ' to confirm ' . $serviceTitle . ' on '
-                        . friendly_slot($date, $time) . ' at Pawpad: ' . $link['url'] . ' (the link is valid until ' . $expires->format('g:i A, j M') . ').'],
-                'slotMessage' => 'Team time held until ' . $expires->format('g:i A, j M') . ' for the payment (' . inr((float) $deposit) . '). '
-                    . ($phone !== '' || $email !== '' ? 'Razorpay is sending the payment link' . ($phone !== '' ? ' by SMS' : '') . ($email !== '' ? ($phone !== '' ? ' and email' : ' by email') : '') . '.' : ''),
+                'depositLink' => ['url' => $link['url'], 'amount' => $total, 'expires' => $expires->format('g:i A, j M')],
+                'slotMessage' => 'Payment link for ' . inr($total) . ' made; the team\'s time is held until ' . $expires->format('g:i A, j M') . '. '
+                    . 'It has not been sent yet: use Email Payment Link, Send on WhatsApp or Copy link on the booking row.',
             ];
         }
-        // Razorpay couldn't be reached: keep the booking, paid at the studio.
-        $pdo->prepare("UPDATE bookings SET status = 'booked', deposit = NULL, deposit_status = '' WHERE id = ?")->execute([$id]);
-        $fit['warning'] = trim($fit['warning'] . ' Razorpay could not make the payment link, so the booking was saved without an online payment.');
+        // Razorpay couldn't be reached: keep the bookings, paid at the studio.
+        $pdo->prepare("UPDATE bookings SET status = 'booked', deposit = NULL, deposit_status = '' WHERE id IN (" . implode(',', array_map('intval', $ids)) . ')')->execute();
+        $warning = trim($warning . ' Razorpay could not make the payment link, so the booking was saved without an online payment.');
     }
 
-    $href = '';
+    $synced = true;
+    foreach ($pets as $pt) {
+        $href = '';
+        if (!$past) {
+            $href = add_booking_event(['id' => $pt['id'], 'ref' => $ref, 'date' => $date, 'time' => $pt['time'], 'pet' => $pt['pet'], 'serviceTitle' => $pt['serviceTitle'], 'segments' => $pt['segments']],
+                $name, $phone, '(walk-in / phone)', $notes);
+            $synced = $synced && $href !== '';
+        }
+        $pdo->prepare('UPDATE bookings SET calendar_href = ?, calendar_status = ? WHERE id = ?')
+            ->execute([$href, $href !== '' ? 'synced' : ($past ? 'not_blocked' : 'failed'), $pt['id']]);
+    }
     if (!$past) {
-        $href = add_booking_event(['id' => $id, 'ref' => $ref, 'date' => $date, 'time' => $time, 'pet' => $pet, 'serviceTitle' => $serviceTitle, 'segments' => $fit['segments']],
-            $name, $phone, '(walk-in / phone)', $notes);
         forget_calendar_cache();
     }
-    $pdo->prepare('UPDATE bookings SET calendar_href = ?, calendar_status = ? WHERE id = ?')
-        ->execute([$href, $href !== '' ? 'synced' : ($past ? 'not_blocked' : 'failed'), $id]);
 
-    $warning = trim(($fit['clash'] !== '' && !$past ? 'Booked despite a clash: ' . $fit['clash'] . '. ' : '') . $fit['warning']);
-    // Added as completed (a walk-in that is done): its invoice is made straight away.
-    $invoice = $status === 'completed' && $mode !== '' ? auto_invoice($admin, $id) : null;
+    // Added as completed (a walk-in that is done): its invoice (one for all the pets) is made straight away.
+    $invoice = $status === 'completed' && $mode !== '' ? auto_invoice($admin, $ids[0]) : null;
+    $segments = [];
+    foreach ($pets as $pt) {
+        $segments = array_merge($segments, $pt['segments']);
+    }
     return closing_day(['date' => $date]) + [
         'invoiceNotice' => $invoice['message'] ?? '',
-        'added' => ['id' => $id, 'ref' => $ref],
+        'added' => ['id' => $ids[0], 'ids' => $ids, 'ref' => $ref],
         'slotBlocked' => !$past,
-        'calendarSynced' => $href !== '',
+        'calendarSynced' => !$past && $synced,
         'warning' => $warning,
         'slotMessage' => $past
             ? 'Recorded for the closing.'
-            : 'Team time reserved: ' . segments_label($fit['segments']) . '.'
-                . ($href !== '' ? ' Added to the info@ calendar.' : ' ⚠️ The calendar event could not be added.') . $calendarNote,
+            : 'Team time reserved: ' . segments_label($segments) . '.'
+                . ($synced ? ' Added to the info@ calendar.' : ' ⚠️ A calendar event could not be added.') . $calendarNote,
     ];
 }
 
