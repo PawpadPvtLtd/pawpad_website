@@ -97,7 +97,18 @@ function invoice_to_array(array $row): array
         'updatedBy' => $row['updated_by'],
         'updatedAt' => to_iso($row['updated_at']),
         'review' => review_message_to_array(review_message_for_invoice((int) $row['id'])),
+        'payLink' => invoice_pay_link_to_array((int) $row['id'], (float) ($data['balance'] ?? 0)),
     ];
+}
+
+/** The Razorpay link for what is due on an invoice (url, amount, valid until), or null. */
+function invoice_pay_link_to_array(int $invoiceId, float $balance): ?array
+{
+    if ($balance <= 0 || !function_exists('invoice_pay_link_row')) {
+        return null;
+    }
+    $p = invoice_pay_link_row($invoiceId);
+    return $p ? ['url' => $p['link_url'], 'amount' => (float) $p['amount'], 'holdUntil' => to_iso($p['hold_until'])] : null;
 }
 
 /** The bookings of one booking reference on one day (with their closing details). */
@@ -200,7 +211,17 @@ function store_invoice(array $admin, array $draft, ?array $existing, bool $send)
         json_error('The email address doesn\'t look right.');
     }
     $paidInFull = !empty($draft['paidInFull']);
-    $totals = invoice_totals(is_array($draft['lines'] ?? null) ? $draft['lines'] : [], $paidInFull, (float) ($draft['deposit'] ?? 0));
+    // Booking payment links: a paid one counts; an unpaid one is cancelled (the invoice gets
+    // its own link for the final amount). What was paid online is read from the bookings.
+    $bookingIds = array_values(array_filter(array_map('intval', $draft['bookingIds'] ?? [])));
+    settle_booking_links_for_invoice($bookingIds, $admin);
+    $deposit = (float) ($draft['deposit'] ?? 0);
+    if ($bookingIds) {
+        $stmt = db()->prepare("SELECT COALESCE(SUM(deposit), 0) FROM bookings WHERE deposit_status = 'paid' AND id IN (" . implode(',', $bookingIds) . ')');
+        $stmt->execute();
+        $deposit = (float) $stmt->fetchColumn();
+    }
+    $totals = invoice_totals(is_array($draft['lines'] ?? null) ? $draft['lines'] : [], $paidInFull, $deposit);
     $data = $totals + [
         'customer' => $customer,
         'payment' => $paidInFull ? clean_text($draft['payment'] ?? 'Paid', 200) : '',
@@ -243,6 +264,9 @@ function store_invoice(array $admin, array $draft, ?array $existing, bool $send)
             }
         }
     }
+    // Money still due: a Razorpay link for exactly that amount (in the email and on the PDF).
+    $invoice = invoice_to_array(invoice_row($id));
+    ensure_invoice_payment_link($invoice);
     $invoice = invoice_to_array(invoice_row($id));
     $mail = ['sent' => false, 'error' => ''];
     if ($send && $customer['email'] !== '') {
@@ -275,6 +299,7 @@ function email_invoice_to(array $invoice, string $email): array
         . 'Total: ' . inr($invoice['subtotal']) . "\n"
         . ($invoice['deposit'] > 0 ? 'Paid online: ' . inr($invoice['deposit']) . "\n" . ($invoice['paid'] > 0 ? 'Paid at the studio: ' . inr($invoice['paid']) . "\n" : '') : '')
         . ($invoice['balance'] > 0 ? 'Amount due: ' . inr($invoice['balance']) . "\n" : ($invoice['payment'] !== '' ? $invoice['payment'] . "\n" : ''))
+        . ($invoice['balance'] > 0 && !empty($invoice['payLink']) ? "\nPay online (secure Razorpay payment):\n" . $invoice['payLink']['url'] . "\n" : '')
         . "\nFor any questions, WhatsApp us on " . STUDIO_WHATSAPP . " or reply to this email.\n\n"
         . "Warm regards,\nPawpad Grooming Studio\nhttps://pawpad.in\n";
     $mail = send_mail('info', $email, $c['name'], ($revised ? 'Revised invoice ' : 'Your Pawpad invoice ') . $invoice['number'], $body, [
@@ -386,6 +411,8 @@ function email_invoice(array $input): array
     if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         json_error('There is no valid email address for this invoice. Type one in, or download the PDF.');
     }
+    ensure_invoice_payment_link($invoice);
+    $invoice = invoice_to_array(invoice_row($invoice['id']));
     $mail = email_invoice_to($invoice, $email);
     if (!$mail['sent']) {
         json_error('The invoice could not be emailed: ' . $mail['error'], 502);

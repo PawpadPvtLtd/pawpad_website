@@ -128,6 +128,14 @@ function build_invoice_pdf(array $invoice): string
     $pdf->SetFont('Carlito', '', 10);
     $color($ink);
     $pdf->MultiCell(70, 5, $invoice['balance'] > 0 ? 'Amount due: ' . inr($invoice['balance']) : ($invoice['payment'] !== '' ? $invoice['payment'] : 'Paid'), 0, 'R');
+    if ($invoice['balance'] > 0 && !empty($invoice['payLink']['url'])) {
+        // Pay online: the Razorpay link (clickable in the PDF).
+        $pdf->SetX(122);
+        $pdf->SetFont('Carlito', 'B', 10);
+        $color($gold);
+        $pdf->Cell(70, 5, 'Pay online: ' . preg_replace('#^https?://#', '', $invoice['payLink']['url']), 0, 2, 'R', false, $invoice['payLink']['url']);
+        $color($ink);
+    }
     $pdf->SetY(max($afterCustomer, $pdf->GetY()) + 7);
 
     // Items

@@ -5758,15 +5758,19 @@
   }
 
   /** A walk-in / phone booking's payment link: a strip under its rows in Today's Closing (copy, WhatsApp, email, check). */
-  function RowPaymentLink({ booking, pets, total, onNotice, onChanged }) {
+  function RowPaymentLink({ booking, pets, invoice, total, onNotice, onChanged }) {
     const [copied, setCopied] = useState(false);
     const [busy, setBusy] = useState("");
-    const url = booking.payment.linkUrl;
+    // An invoice's link (the final amount) or, before the invoice, the booking's link.
+    const link = invoice ? { url: invoice.payLink.url, holdUntil: invoice.payLink.holdUntil } : { url: booking.payment.linkUrl, holdUntil: booking.payment.holdUntil };
+    const url = link.url;
     const digits = String(booking.customer.phone || "").replace(/\D/g, "");
     const wa = digits ? (digits.length === 10 ? "91" + digits : digits) : "";
-    const until = booking.payment.holdUntil ? new Date(booking.payment.holdUntil).toLocaleString("en-IN", { hour: "numeric", minute: "2-digit", day: "numeric", month: "short" }) : "";
+    const until = link.holdUntil ? new Date(link.holdUntil).toLocaleString("en-IN", { hour: "numeric", minute: "2-digit", day: "numeric", month: "short" }) : "";
     const count = (pets || [booking]).length;
-    const message = `Hi ${booking.customer.name}, please pay ${formatRupees(total)} to confirm your Pawpad booking ${booking.ref}: ${url}`;
+    const message = invoice
+      ? `Hi ${booking.customer.name}, thank you for visiting Pawpad! Your invoice ${invoice.number} is ${formatRupees(total)}. Please pay here: ${url}`
+      : `Hi ${booking.customer.name}, please pay ${formatRupees(total)} to confirm your Pawpad booking ${booking.ref}: ${url}`;
     const btn = { padding: "6px 12px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: "6px", textDecoration: "none" };
     const email = async () => {
       let address = booking.customer.email || "";
@@ -5775,8 +5779,14 @@
         if (!address) return;
       }
       setBusy("email");
-      const r = await window.PawpadApi.call("resend_payment_link", { id: booking.id, email: address });
+      const r = invoice
+        ? await window.PawpadApi.call("email_invoice", { id: invoice.id, email: address })
+        : await window.PawpadApi.call("resend_payment_link", { id: booking.id, email: address });
       setBusy("");
+      if (invoice && r.ok) {
+        onNotice(`✓ Invoice ${invoice.number} with its payment link emailed to ${address}.`);
+        return onChanged();
+      }
       if (!r.ok) {
         onNotice("⚠️ " + ((r.data && r.data.error) || "The payment link could not be emailed."));
         if (r.data && /already been paid/.test(r.data.error || "")) onChanged();
@@ -5797,10 +5807,12 @@
         React.createElement("div", { style: { fontWeight: 700, fontSize: "13px", color: "var(--admin-gold)" } },
           `💳 Waiting for payment · ${formatRupees(total)}`),
         React.createElement("div", { style: { fontSize: "12px", color: "var(--admin-text-muted)", marginTop: "2px" } },
-          `Razorpay link for ${booking.ref}${count > 1 ? ` (all ${count} pets)` : ""}${until ? ` · valid until ${until}` : ""} · not sent automatically`)),
+          invoice
+            ? `Razorpay link for invoice ${invoice.number} (the final amount${count > 1 ? `, all ${count} pets` : ""})${until ? ` · valid until ${until}` : ""}`
+            : `Razorpay link for ${booking.ref}${count > 1 ? ` (all ${count} pets)` : ""}${until ? ` · valid until ${until}` : ""} · not sent automatically`)),
       React.createElement("div", { style: { display: "flex", gap: "8px", flexWrap: "wrap" } },
         React.createElement("button", { type: "button", className: "btn-admin btn-admin-primary", style: btn, disabled: busy === "email", "data-email-link": booking.ref, onClick: email },
-          busy === "email" ? "Sending…" : "✉️ Email Payment Link"),
+          busy === "email" ? "Sending…" : invoice ? "✉️ Email invoice + link" : "✉️ Email Payment Link"),
         wa && React.createElement("a", { className: "btn-admin btn-admin-secondary", style: btn, target: "_blank", rel: "noopener noreferrer",
           href: `https://wa.me/${wa}?text=${encodeURIComponent(message)}` }, "WhatsApp"),
         React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: btn, onClick: () => {
@@ -5956,7 +5968,9 @@
                   const group = rows.filter((x) => x.ref === b.ref);
                   const isFirst = group[0] === b;
                   const isLast = group[group.length - 1] === b;
-                  const linkRow = group.find((x) => x.depositStatus === "awaiting" && x.payment && x.payment.linkUrl);
+                  const groupInvoice = group[0].invoice;
+                  const invoiceLink = groupInvoice && groupInvoice.balance > 0 && groupInvoice.payLink ? groupInvoice : null;
+                  const linkRow = !invoiceLink && group.find((x) => x.depositStatus === "awaiting" && x.payment && x.payment.linkUrl);
                   return [React.createElement(
                     "tr",
                     { key: b.id, "data-closing": b.ref, style: { background: !f.status && !isFuture ? "rgba(220, 80, 60, 0.06)" : "transparent" } },
@@ -5987,9 +6001,11 @@
                       isFirst
                         ? React.createElement(InvoiceActions, { booking: b, invoice: b.invoice, canMake: !isFuture && group.some((x) => (forms[x.id] || closingForm(x)).status === "completed"), onOpen: setInvoiceOpen, onNotice: setNotice, onChanged: () => load() })
                         : React.createElement("span", { "data-same-invoice": b.ref, style: { fontSize: "11px", color: "var(--admin-text-faint)" } }, `One invoice for all ${group.length} pets (on ${group[0].pet.name || "the first pet"}'s row)`))
-                  ), isLast && linkRow && React.createElement("tr", { key: `link-${b.ref}` },
+                  ), isLast && (linkRow || invoiceLink) && React.createElement("tr", { key: `link-${b.ref}` },
                     React.createElement("td", { colSpan: 9, style: { padding: "0 6px 12px" } },
-                      React.createElement(RowPaymentLink, { booking: linkRow, pets: group, total: group.reduce((sum, x) => sum + (Number(x.deposit) || 0), 0), onNotice: setNotice, onChanged: () => load() })))];
+                      invoiceLink
+                        ? React.createElement(RowPaymentLink, { booking: group[0], pets: group, invoice: invoiceLink, total: invoiceLink.payLink.amount, onNotice: setNotice, onChanged: () => load() })
+                        : React.createElement(RowPaymentLink, { booking: linkRow, pets: group, total: group.reduce((sum, x) => sum + (Number(x.deposit) || 0), 0), onNotice: setNotice, onChanged: () => load() })))];
                 }))
               )
             ),
@@ -6327,6 +6343,8 @@
       day && day.depositsActive && f.status === "" && React.createElement("label", { "data-deposit-option": true, style: { display: "flex", gap: "8px", alignItems: "center", fontSize: "13px" } },
         React.createElement("input", { type: "checkbox", checked: f.depositLink, onChange: (e) => set({ depositLink: e.target.checked }), "aria-label": "Send a payment link" }),
         `Make a Razorpay payment link for the full price${pets.length > 1 ? " of all the pets (one link)" : " of the service"}. It is sent only when you click Email Payment Link (or WhatsApp / copy it) on the booking row. The time is held ${day.linkHours} hour${day.linkHours === 1 ? "" : "s"} and confirmed once paid.`),
+      day && day.depositsActive && f.status === "" && React.createElement("p", { "data-link-hint": true, style: { fontSize: "12px", color: "var(--admin-text-muted)", margin: "-6px 0 0 24px" } },
+        "Customer already at the studio? Untick this: the invoice will carry the payment link, for the final amount including any extras."),
       React.createElement("div", { style: { display: "flex", gap: "12px", flexWrap: "wrap" } },
         React.createElement("div", { style: { minWidth: "140px" } },
           React.createElement("label", { style: label, htmlFor: "walkin-mode" }, "Payment mode"),

@@ -51,13 +51,16 @@ function closing_rows(string $date): array
     $rows = $stmt->fetchAll();
     // The invoice each booking is on, if any.
     $invoices = [];
-    $inv = db()->prepare('SELECT ib.booking_id, i.id, i.number, i.email_status, i.revision, w.status AS w_status, w.reason AS w_reason, w.error AS w_error
+    $inv = db()->prepare('SELECT ib.booking_id, i.id, i.number, i.email_status, i.revision, i.data, w.status AS w_status, w.reason AS w_reason, w.error AS w_error
         FROM invoice_bookings ib JOIN invoices i ON i.id = ib.invoice_id JOIN bookings b ON b.id = ib.booking_id
         LEFT JOIN whatsapp_messages w ON w.invoice_id = i.id WHERE b.slot_date = ?');
     $inv->execute([$date]);
     foreach ($inv->fetchAll() as $r) {
+        $balance = (float) ((json_decode((string) $r['data'], true) ?: [])['balance'] ?? 0);
         $invoices[(int) $r['booking_id']] = ['id' => (int) $r['id'], 'number' => $r['number'], 'emailStatus' => $r['email_status'], 'revision' => (int) $r['revision'],
-            'review' => $r['w_status'] !== null ? ['status' => $r['w_status'], 'reason' => $r['w_reason'], 'error' => $r['w_error']] : null];
+            'review' => $r['w_status'] !== null ? ['status' => $r['w_status'], 'reason' => $r['w_reason'], 'error' => $r['w_error']] : null,
+            // What is still due, and its Razorpay link (shown under the booking in Today's Closing).
+            'balance' => $balance, 'payLink' => invoice_pay_link_to_array((int) $r['id'], $balance)];
     }
     // The payment link of walk-in / phone bookings, so its buttons can show on the row.
     $payments = [];

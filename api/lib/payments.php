@@ -337,8 +337,11 @@ function sync_day_link_payments(string $date): void
         return;
     }
     $stmt = db()->prepare("SELECT DISTINCT p.* FROM payments p JOIN bookings b ON b.payment_ref = p.id
-        WHERE b.slot_date = ? AND p.kind = 'link' AND p.status IN ('created', 'expired') AND p.created_at > ?");
-    $stmt->execute([$date, gmdate('Y-m-d H:i:s', time() - 7 * 86400)]);
+        WHERE b.slot_date = ? AND p.kind = 'link' AND p.status IN ('created', 'expired') AND p.created_at > ?
+        UNION SELECT p.* FROM payments p JOIN invoices i ON i.id = p.invoice_id
+        WHERE i.invoice_date = ? AND p.kind = 'link' AND p.status IN ('created', 'expired') AND p.created_at > ?");
+    $since = gmdate('Y-m-d H:i:s', time() - 14 * 86400);
+    $stmt->execute([$date, $since, $date, $since]);
     foreach (array_slice($stmt->fetchAll(), 0, 10) as $p) {
         sync_link_payment($p);
     }
@@ -382,7 +385,7 @@ function resend_payment_link(array $admin, array $input): array
     $mail = send_mail('info', $email, (string) $row['customer_name'], 'Please pay ' . inr((float) $p['amount']) . ' for your Pawpad booking (' . $row['ref'] . ')',
         'Dear ' . $row['customer_name'] . ",\n\nThank you for booking with Pawpad! To confirm your booking " . $row['ref'] . ', please pay '
         . inr((float) $p['amount']) . " online (secure Razorpay payment):\n\n" . $p['link_url'] . "\n\n"
-        . implode("\n", $lines) . "\n\n"
+        . implode("\n\n", $lines) . "\n\n"
         . 'The link is valid until ' . $until->format('g:i A, j M') . ". Any extras decided at the studio are paid there.\n\n"
         . 'For any questions, WhatsApp us on ' . STUDIO_WHATSAPP . ".\n\nWarm regards,\nPawpad Grooming Studio\nhttps://pawpad.in\n");
     if (!$mail['sent']) {
@@ -391,6 +394,142 @@ function resend_payment_link(array $admin, array $input): array
     db()->prepare('UPDATE bookings SET admin_log = ? WHERE id = ?')
         ->execute([booking_log_entry($row, $admin, 'Payment link emailed to ' . $email . '.'), $row['id']]);
     return ['sentTo' => $email, 'via' => 'info@pawpad.in'];
+}
+
+// ---------------------------------------------------------------------------
+// Invoice payment links: the final amount, made when the invoice is made or emailed
+// ---------------------------------------------------------------------------
+
+const INVOICE_LINK_DAYS = 7;
+
+/** Cancels an unpaid Razorpay payment link (so it can't be paid any more). */
+function cancel_payment_link(array $p): void
+{
+    if ($p['kind'] === 'link' && in_array($p['status'], ['created', 'expired'], true)) {
+        razorpay_request('POST', '/v1/payment_links/' . rawurlencode((string) $p['razorpay_id']) . '/cancel');
+        db()->prepare("UPDATE payments SET status = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('created', 'expired')")->execute([now_utc(), $p['id']]);
+    }
+}
+
+/**
+ * Before an invoice is made for these bookings: a booking payment link that was paid is
+ * confirmed; one that wasn't is cancelled (the invoice's own link replaces it, with the
+ * final amount), and the booking no longer waits for it.
+ */
+function settle_booking_links_for_invoice(array $bookingIds, array $admin): void
+{
+    $ids = array_values(array_filter(array_map('intval', $bookingIds)));
+    if (!$ids || !deposits_active()) {
+        return;
+    }
+    $stmt = db()->prepare('SELECT DISTINCT p.* FROM payments p JOIN bookings b ON b.payment_ref = p.id
+        WHERE b.id IN (' . implode(',', $ids) . ") AND p.kind = 'link' AND p.purpose = 'grooming' AND p.status IN ('created', 'expired')");
+    $stmt->execute();
+    foreach ($stmt->fetchAll() as $p) {
+        if (sync_link_payment($p)) {
+            continue;
+        }
+        cancel_payment_link($p);
+        $rows = db()->prepare('SELECT * FROM bookings WHERE payment_ref = ?');
+        $rows->execute([$p['id']]);
+        foreach ($rows->fetchAll() as $row) {
+            db()->prepare("UPDATE bookings SET status = IF(status IN ('pending', 'expired'), 'booked', status), deposit = NULL, deposit_status = '', admin_log = ? WHERE id = ?")
+                ->execute([booking_log_entry($row, $admin, 'Booking payment link (' . inr((float) $p['amount']) . ') cancelled: the invoice has its own link for the final amount.'), $row['id']]);
+        }
+    }
+}
+
+/** The invoice's payment link that can still be paid, or null. */
+function invoice_pay_link_row(int $invoiceId): ?array
+{
+    $stmt = db()->prepare("SELECT * FROM payments WHERE invoice_id = ? AND purpose = 'invoice' AND status = 'created' AND hold_until > ? ORDER BY id DESC LIMIT 1");
+    $stmt->execute([$invoiceId, now_utc()]);
+    $row = $stmt->fetch();
+    return $row ?: null;
+}
+
+/**
+ * Makes sure an invoice with money due has a Razorpay link for exactly that amount (an
+ * older link for another amount is cancelled). Nothing is due: any link is cancelled.
+ * Returns the link, or null (nothing due, payments off, or Razorpay unreachable).
+ */
+function ensure_invoice_payment_link(array $invoice): ?array
+{
+    $current = invoice_pay_link_row((int) $invoice['id']);
+    if (!deposits_active() || $invoice['balance'] <= 0) {
+        if ($current) {
+            cancel_payment_link($current);
+        }
+        return null;
+    }
+    if ($current && abs((float) $current['amount'] - (float) $invoice['balance']) < 0.005) {
+        return $current;
+    }
+    if ($current) {
+        cancel_payment_link($current);
+    }
+    $c = $invoice['customer'];
+    $expires = (new DateTimeImmutable('now', studio_tz()))->modify('+' . INVOICE_LINK_DAYS . ' days')->setTime(23, 0);
+    $link = create_razorpay_link((float) $invoice['balance'], 'Pawpad invoice ' . $invoice['number'],
+        ['name' => $c['name'], 'phone' => $c['phone'], 'email' => $c['email']], $expires,
+        substr(str_replace('/', '-', $invoice['number']) . '-' . time(), 0, 40), ['invoice' => $invoice['number'], 'purpose' => 'invoice'], false);
+    if (!$link) {
+        return null;
+    }
+    $id = new_payment('link', 'invoice', $link['id'], (string) $invoice['bookingRef'], (float) $invoice['balance'], $expires, $link['url']);
+    db()->prepare('UPDATE payments SET invoice_id = ? WHERE id = ?')->execute([$invoice['id'], $id]);
+    return payment_row($id);
+}
+
+/**
+ * An invoice's link was paid: the amount counts as paid online on its bookings (so Today's
+ * Closing shows it like any online payment), the invoice is marked paid and emailed again.
+ */
+function confirm_paid_invoice(array $p): array
+{
+    $row = invoice_row((int) $p['invoice_id']);
+    $invoice = invoice_to_array($row);
+    $amount = (float) $p['amount'];
+    $stmt = db()->prepare('SELECT b.*, c.amount AS c_amount, c.mode AS c_mode FROM bookings b JOIN invoice_bookings ib ON ib.booking_id = b.id
+        LEFT JOIN booking_closing c ON c.booking_id = b.id WHERE ib.invoice_id = ? ORDER BY b.slot_time, b.id');
+    $stmt->execute([$row['id']]);
+    $bookings = $stmt->fetchAll();
+    // Each pet's part: what was left to pay for it; anything else (extras) goes on the first pet.
+    $left = $amount;
+    $shares = [];
+    foreach ($bookings as $k => $b) {
+        // Left to pay for this pet: the amount in Today's Closing, or else its price less what was paid online.
+        $paidOnline = ($b['deposit_status'] ?? '') === 'paid' ? (float) $b['deposit'] : 0.0;
+        $due = ($b['c_mode'] ?? '') !== '' && $b['c_mode'] !== null ? 0.0
+            : ($b['c_amount'] !== null ? (float) $b['c_amount'] : max(0.0, (float) ($b['price'] ?? 0) - $paidOnline));
+        $shares[$k] = min($left, max(0.0, $due));
+        $left -= $shares[$k];
+    }
+    if ($bookings && $left > 0.004) {
+        $shares[0] += $left;
+    }
+    foreach ($bookings as $k => $b) {
+        if ($shares[$k] <= 0) {
+            continue;
+        }
+        $wasPaid = ($b['deposit_status'] ?? '') === 'paid';
+        db()->prepare('UPDATE bookings SET deposit = ?, deposit_status = \'paid\', payment_ref = ?, admin_log = ? WHERE id = ?')
+            ->execute([round(($wasPaid ? (float) $b['deposit'] : 0.0) + $shares[$k], 2), $wasPaid ? $b['payment_ref'] : $p['id'],
+                booking_log_entry($b, ['email' => 'Razorpay'], inr($shares[$k]) . ' paid online (invoice ' . $invoice['number'] . ').'), $b['id']]);
+        db()->prepare("UPDATE booking_closing SET amount = GREATEST(amount - ?, 0) WHERE booking_id = ? AND mode = '' AND amount IS NOT NULL")->execute([$shares[$k], $b['id']]);
+    }
+    $data = json_decode((string) $row['data'], true) ?: [];
+    $data['deposit'] = round((float) ($data['deposit'] ?? 0) + $amount, 2);
+    $data['total'] = round(max(0, (float) $data['subtotal'] - $data['deposit']), 2);
+    $data['paid'] = round(min((float) ($data['paid'] ?? 0), $data['total']), 2);
+    $data['balance'] = round($data['total'] - $data['paid'], 2);
+    $data['paidInFull'] = $data['balance'] <= 0;
+    $data['payment'] = $data['balance'] <= 0 ? 'Paid online via Razorpay' : ($data['payment'] ?? '');
+    db()->prepare('UPDATE invoices SET data = ?, updated_at = ? WHERE id = ?')->execute([json_encode($data, JSON_UNESCAPED_UNICODE), now_utc(), $row['id']]);
+    $invoice = invoice_to_array(invoice_row((int) $row['id']));
+    // The paid invoice to the customer, as a receipt.
+    $mail = $invoice['customer']['email'] !== '' ? email_invoice_to($invoice, $invoice['customer']['email']) : ['sent' => false];
+    return ['invoice' => $invoice['number'], 'emailSent' => $mail['sent']];
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +595,9 @@ function finalize_payment(int $paymentRowId, string $paymentId): array
         ->execute([$paymentId, now_utc(), now_utc(), $p['id']]);
     $pdo->commit();
     $p = payment_row((int) $p['id']);
+    if ($p['purpose'] === 'invoice') {
+        return confirm_paid_invoice($p);
+    }
     return $p['purpose'] === 'boarding' ? confirm_paid_boarding($p) : confirm_paid_bookings($p);
 }
 
