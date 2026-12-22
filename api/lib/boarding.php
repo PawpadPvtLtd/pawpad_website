@@ -12,7 +12,8 @@ if (!defined('PAWPAD_API')) {
 }
 
 const BOARDING_STATUSES = ['new' => 'New', 'awaiting_deposit' => 'Awaiting payment', 'confirmed' => 'Confirmed', 'declined' => 'Declined', 'completed' => 'Completed', 'cancelled' => 'Cancelled'];
-// Requests can be made from today up to this many days ahead; a stay is at most this many nights.
+// Requests can be made from today up to this many days ahead; a stay is at most this many days.
+// Boarding is counted in DAYS, both ends included: 16th to 19th = 16, 17, 18, 19 = 4 days.
 const BOARDING_DAYS_AHEAD = 92;
 const BOARDING_MAX_NIGHTS = 60;
 
@@ -22,13 +23,13 @@ function boarding_dogs_per_night(): int
     return max(1, min(50, (int) (pawpad_config()['boarding_dogs_per_night'] ?? 3)));
 }
 
-/** Every night from check-in up to (not including) check-out, as 'Y-m-d'. */
+/** Every day of a stay, from check-in up to and including check-out, as 'Y-m-d' (16th–19th = 4 days). */
 function boarding_night_dates(string $from, string $to): array
 {
     $nights = [];
     $d = parse_studio_date($from);
     $end = parse_studio_date($to);
-    while ($d && $end && $d < $end && count($nights) < 400) {
+    while ($d && $end && $d <= $end && count($nights) < 400) {
         $nights[] = $d->format('Y-m-d');
         $d = $d->modify('+1 day');
     }
@@ -163,7 +164,7 @@ function create_boarding_request(array $input): array
             $items[] = [
                 'title' => clean_text($item['title'] ?? '', 255),
                 'quantity' => max(1, min(30, (int) ($item['quantity'] ?? 1))),
-                // Overnight stays: nights per dog (0 for a day visit such as the Trial Day).
+                // Overnight stays: days per dog, both ends counted (0 for a day visit such as the Trial Day).
                 'nights' => max(0, min(90, (int) ($item['nights'] ?? 0))),
                 'price' => clean_text($item['priceDisplay'] ?? ($item['price'] ?? ''), 60),
                 'lineTotal' => clean_text($item['lineTotal'] ?? '', 40),
@@ -189,18 +190,18 @@ function create_boarding_request(array $input): array
             json_error('Please choose a check-in date from today up to 3 months ahead.');
         }
         if ($out <= $in || $out > $in->modify('+' . BOARDING_MAX_NIGHTS . ' days')) {
-            json_error('The check-out date must be after the check-in date (up to ' . BOARDING_MAX_NIGHTS . ' nights).');
+            json_error('The check-out date must be after the check-in date (up to ' . BOARDING_MAX_NIGHTS . ' days).');
         }
         $checkIn = $in->format('Y-m-d');
         $checkOut = $out->format('Y-m-d');
         $nights = count(boarding_night_dates($checkIn, $checkOut));
         if ($dogs > boarding_dogs_per_night()) {
-            json_error('We can board up to ' . boarding_dogs_per_night() . ' dogs per night. Please WhatsApp us on ' . STUDIO_WHATSAPP . ' for a larger group.');
+            json_error('We can board up to ' . boarding_dogs_per_night() . ' dogs per day. Please WhatsApp us on ' . STUDIO_WHATSAPP . ' for a larger group.');
         }
         $full = $dogs > 0 ? boarding_full_nights($checkIn, $checkOut, $dogs) : [];
         if ($full) {
             send_json(['ok' => false, 'full' => $full, 'error' => 'Sorry, boarding is fully booked on ' . boarding_nights_text($full)
-                . ' (up to ' . boarding_dogs_per_night() . ' dogs per night). Please choose other dates, or WhatsApp us on ' . STUDIO_WHATSAPP . '.'], 409);
+                . ' (up to ' . boarding_dogs_per_night() . ' dogs per day). Please choose other dates, or WhatsApp us on ' . STUDIO_WHATSAPP . '.'], 409);
         }
     }
     $total = clean_text($input['total'] ?? '', 40);
@@ -250,7 +251,7 @@ function boarding_item_line(array $i): string
 {
     $count = $i['quantity'] . ' dog' . ($i['quantity'] > 1 ? 's' : '');
     $what = ($i['nights'] ?? 0) > 0
-        ? $count . ' × ' . $i['nights'] . ' night' . ($i['nights'] > 1 ? 's' : '')
+        ? $count . ' × ' . $i['nights'] . ' day' . ($i['nights'] > 1 ? 's' : '')
         : ($i['quantity'] > 1 ? $count : '');
     return $i['title'] . ($what !== '' ? ' — ' . $what : '') . ($i['price'] !== '' ? ' — ' . $i['price'] : '')
         . (($i['lineTotal'] ?? '') !== '' ? ' (' . $i['lineTotal'] . ')' : '');
@@ -264,7 +265,7 @@ function boarding_dates_text(string $date, string $end, int $nights, string $tim
     }
     if ($end !== '') {
         return 'Check-in: ' . $date . ($time !== '' && $time !== 'Flexible' ? ' · ' . $time : '') . "\n"
-            . 'Check-out: ' . $end . ($nights > 0 ? ' (' . $nights . ' night' . ($nights > 1 ? 's' : '') . ')' : '') . "\n";
+            . 'Check-out: ' . $end . ($nights > 0 ? ' (' . $nights . ' day' . ($nights > 1 ? 's' : '') . ')' : '') . "\n";
     }
     return 'Requested: ' . $date . ($time !== '' ? ' · ' . $time : '') . "\n";
 }

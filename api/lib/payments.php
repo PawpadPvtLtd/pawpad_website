@@ -894,7 +894,7 @@ function send_boarding_deposit_link(array $admin, array $input): array
     // The full stay (the estimate shown to the customer), unless staff typed another amount.
     $amount = parse_amount($input['amount'] ?? '') ?? parse_amount((string) $row['total']);
     if ($amount === null || $amount <= 0) {
-        json_error('Please type the amount for this stay (nights × price per dog, plus the trial day fee if any).');
+        json_error('Please type the amount for this stay (days × price per dog, plus the trial day fee if any).');
     }
     $expires = (new DateTimeImmutable('now', studio_tz()))->modify('+' . (int) round(deposit_link_hours() * 60) . ' minutes');
     $link = create_razorpay_link($amount, 'Pawpad boarding stay (' . $row['ref'] . ', ' . $dogs . ' dog' . ($dogs > 1 ? 's' : '') . ')',

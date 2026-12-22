@@ -96,7 +96,7 @@ const CART_CATALOG = [
     title: "Overnight Boarding",
     category: "Boarding",
     price: 1000,
-    priceDisplay: "₹1,000 / night",
+    priceDisplay: "₹1,000 / day",
     desc: "Calm, supervised overnight stay for small dogs (trial day mandatory)",
     requiresPetInfo: true,
     isDogOnly: true,
@@ -692,11 +692,11 @@ function CartDrawer({ open, onClose, onCheckout }) {
                   React.createElement("h5", { className: "cart-item-title" }, item.title),
                   item.desc ? React.createElement("p", { className: "cart-item-desc" }, item.desc) : null,
                   isPerNightItem(item) && React.createElement("p", { className: "cart-item-desc", "data-per-night-hint": true, style: { fontWeight: 600 } },
-                    `${item.quantity || 1} dog${(item.quantity || 1) === 1 ? "" : "s"}, per night. You'll choose check-in and check-out dates at checkout.`),
+                    `${item.quantity || 1} dog${(item.quantity || 1) === 1 ? "" : "s"}, per day (check-in and check-out days both count). You'll choose the dates at checkout.`),
                   React.createElement(
                     "div",
                     { className: "cart-item-bottom" },
-                    React.createElement("span", { className: "cart-item-price" }, `₹${formatInr(item.price * (item.quantity || 1))}${isPerNightItem(item) ? " / night" : ""}`),
+                    React.createElement("span", { className: "cart-item-price" }, `₹${formatInr(item.price * (item.quantity || 1))}${isPerNightItem(item) ? " / day" : ""}`),
                     React.createElement(
                       "div",
                       { className: "cart-qty-stepper" },
@@ -824,21 +824,24 @@ function localDateValue(d) {
 }
 
 /**
- * Overnight boarding is priced per dog, per night: the cart quantity is the number of dogs,
- * and the nights come from the check-in and check-out dates chosen at checkout.
+ * Overnight boarding is priced per dog, per DAY: the cart quantity is the number of dogs, and
+ * the days come from the check-in and check-out dates, both counted (16th–19th = 4 days).
  */
 function isPerNightItem(item) {
-  return Boolean(item) && item.category === "Boarding" && (item.id === "boarding-overnight" || /night/i.test(String(item.priceDisplay || "")));
+  return Boolean(item) && item.category === "Boarding" && (item.id === "boarding-overnight" || /night|per day|\/\s*day/i.test(String(item.priceDisplay || "")));
 }
 const BOARDING_MAX_NIGHTS = 60;
 
-/** Nights between check-in and check-out (date strings from the date boxes); 0 if either is missing. */
+/**
+ * Days of a stay, check-in and check-out both counted (16th–19th = 4 days); 0 if a date is
+ * missing or check-out isn't after check-in.
+ */
 function stayNights(startIso, endIso) {
   if (!startIso || !endIso) return 0;
   const a = new Date(startIso);
   const b = new Date(endIso);
   const n = Math.round((Date.UTC(b.getFullYear(), b.getMonth(), b.getDate()) - Date.UTC(a.getFullYear(), a.getMonth(), a.getDate())) / 86400000);
-  return n > 0 ? n : 0;
+  return n > 0 ? n + 1 : 0;
 }
 
 function generateCheckoutDates() {
@@ -1031,8 +1034,8 @@ function CheckoutModal({ open, onClose }) {
   const endDateLabel = customerData.endDate
     ? new Date(customerData.endDate).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short", year: "numeric" })
     : "";
-  // "Mon, 12 Oct 2026 → Sat, 17 Oct 2026 (5 nights)"
-  const stayLabel = hasStayItems && nights > 0 ? `${enquiryDateLabel} → ${endDateLabel} (${nights} night${nights === 1 ? "" : "s"})` : "";
+  // "Mon, 12 Oct 2026 → Sat, 17 Oct 2026 (6 days)" — both ends counted
+  const stayLabel = hasStayItems && nights > 0 ? `${enquiryDateLabel} → ${endDateLabel} (${nights} day${nights === 1 ? "" : "s"})` : "";
   const dogsPerNight = boardingNights ? boardingNights.dogsPerNight : 3;
   const tooManyDogs = hasStayItems && stayDogs > dogsPerNight;
   // Nights of the chosen stay without room for these dogs.
@@ -2088,12 +2091,12 @@ function CheckoutModal({ open, onClose }) {
                   const problem = thursday
                     ? `The studio is closed on Thursdays, so ${isThursdayValue(customerData.date) ? "check-in" : "check-out"} can't be on a Thursday. Please choose another day.`
                     : tooManyDogs
-                      ? `We can board up to ${dogsPerNight} dogs per night. Please WhatsApp us on +91 91484 43330 for a larger group.`
+                      ? `We can board up to ${dogsPerNight} dogs per day. Please WhatsApp us on +91 91484 43330 for a larger group.`
                       : fullNights.length
                         ? `Sorry, boarding is fully booked on ${fullNights.slice(0, 4).map((v) => PawpadSlots.formatDate(v, { weekday: "short", day: "numeric", month: "short" })).join(", ")}${fullNights.length > 4 ? ` and ${fullNights.length - 4} more` : ""} (up to ${dogsPerNight} dogs per night). Please choose other dates.`
                         : "";
                   const info = hasStayItems
-                    ? (stayLabel ? `${nights} night${nights === 1 ? "" : "s"} · ${stayDogs} dog${stayDogs === 1 ? "" : "s"}. We'll confirm the dates with you.` : "Choose the day you drop your dog off and the day you pick them up.")
+                    ? (stayLabel ? `${nights} day${nights === 1 ? "" : "s"} · ${stayDogs} dog${stayDogs === 1 ? "" : "s"}. We'll confirm the dates with you.` : "Choose the day you drop your dog off and the day you pick them up.")
                     : "From today up to 3 months ahead. We'll confirm the dates with you.";
                   return React.createElement("div", null,
                     React.createElement("div", { style: { display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-start" } },
@@ -2109,7 +2112,7 @@ function CheckoutModal({ open, onClose }) {
                           setCustomerData((d) => {
                             const next = { ...d, date: PawpadSlots.toDate(v).toISOString() };
                             // A check-out on or before the new check-in no longer fits.
-                            if (next.endDate && stayNights(next.date, next.endDate) < 1) next.endDate = null;
+                            if (next.endDate && stayNights(next.date, next.endDate) < 2) next.endDate = null;
                             return next;
                           });
                         },
@@ -2230,7 +2233,7 @@ function CheckoutModal({ open, onClose }) {
                           null,
                           React.createElement("strong", null, item.title),
                           React.createElement("span", { className: "review-item-qty" }, isPerNightItem(item)
-                            ? ` · ${item.quantity || 1} dog${(item.quantity || 1) === 1 ? "" : "s"} × ${Math.max(1, nights)} night${Math.max(1, nights) === 1 ? "" : "s"}`
+                            ? ` · ${item.quantity || 1} dog${(item.quantity || 1) === 1 ? "" : "s"} × ${Math.max(1, nights)} day${Math.max(1, nights) === 1 ? "" : "s"}`
                             : ` × ${item.quantity || 1}`)
                         ),
                         React.createElement("span", { className: "review-item-price" }, `₹${formatInr(lineTotal(item))}`)

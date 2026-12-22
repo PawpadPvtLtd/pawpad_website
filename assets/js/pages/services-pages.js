@@ -53,7 +53,7 @@ function BoardingPage({ onBook, onAddToCart }) {
       title: "Overnight Boarding",
       price: "₹1,000",
       priceNum: 1000,
-      priceUnit: "per dog, per night",
+      priceUnit: "per dog, per day",
       img: "assets/img/pawpad/boarding-dog-sleep-mask.webp",
       desc: "A calm, supervised overnight stay in the same space and with the same small cohort your dog got to know during their trial day. Currently open to small dogs only.",
       includes: [

@@ -1026,7 +1026,7 @@
       lead: "Home-like, un-caged environment with personalized feeding schedules, direct human observation, and zero-stress routines for small dogs.",
       heroImage: "assets/img/pawpad/boarding-sleeping-puppy-toy.webp",
       trialDayFee: "₹850",
-      overnightFee: "₹1,000 / night",
+      overnightFee: "₹1,000 / day",
       policyNotice: "Currently open strictly to small dogs only. A mandatory Trial Day assessment must be successfully completed before any overnight booking is accepted.",
       whatsappNumber: "919148443330",
       packages: [
@@ -1053,7 +1053,7 @@
           title: "Overnight Boarding",
           price: "₹1,000",
           priceNum: 1000,
-          priceUnit: "per dog, per night",
+          priceUnit: "per dog, per day",
           img: "assets/img/pawpad/boarding-dog-sleep-mask.webp",
           desc: "A calm, un-caged overnight stay in our home-like environment with personalized attention and peaceful sleep routines.",
           includes: [
@@ -1571,6 +1571,14 @@
           parsed.contact.phone2 = "";
           parsed.contact.phone2Display = "";
         }
+      }
+      // Boarding is priced per day (check-in and check-out both count): old "per night" wording is updated.
+      if (parsed && parsed.boarding) {
+        const toDay = (v) => (typeof v === "string" ? v.replace(/per night/gi, "per day").replace(/\/\s*night\b/gi, "/ day") : v);
+        parsed.boarding.overnightFee = toDay(parsed.boarding.overnightFee);
+        (parsed.boarding.packages || []).forEach((pkg) => {
+          if (pkg) { pkg.priceUnit = toDay(pkg.priceUnit); pkg.price = toDay(pkg.price); }
+        });
       }
       // Second studio number (November 2026): shown on the Contact page and in the footer
       // unless another second number was saved.
