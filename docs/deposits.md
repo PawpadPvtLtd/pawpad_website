@@ -32,6 +32,14 @@ of the service online when they book.
   pet; if the booking has no email you're asked for one), **WhatsApp** or **Copy link**.
   The time is held for **2 hours** (never past the first appointment). Once paid, the booking
   is confirmed: calendar event, and email if there is an address.
+- **The invoice carries the final payment link.** When an invoice is made or emailed and money
+  is still due (for example extras added on the invoice), the server makes a Razorpay link for
+  exactly the **amount due**, puts it in the invoice email and on the PDF ("Pay online"), and
+  **cancels** any older unpaid booking link, so the customer can't pay the wrong amount. Today's
+  Closing then shows the strip with the invoice amount (**Email invoice + link**, WhatsApp, Copy
+  link, Check payment). Once paid, the invoice is marked "Paid online via Razorpay", emailed again
+  as a receipt, and the pets show as paid online. A customer already at the studio: untick the
+  payment link in the walk-in form; the invoice brings the link.
 - **Paid but still showing as unpaid?** Today's Closing asks Razorpay directly whenever it
   opens, and **Check payment** on the row asks again. A walk-in that pays after its time was
   released is still booked (a clash shows on the timeline), and an amount already typed in the
