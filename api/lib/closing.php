@@ -16,7 +16,8 @@ const CLOSING_STATUSES = ['completed' => 'Completed', 'no_show' => 'No-show', 'c
 
 function closing_modes(): array
 {
-    return PAYMENT_MODES + ['not_paid' => 'Not paid'];
+    // "Razorpay (online link)": paid with a Razorpay link (the invoice carries it); not money taken at the studio.
+    return PAYMENT_MODES + ['razorpay' => 'Razorpay (online link)', 'not_paid' => 'Not paid'];
 }
 
 /** The closing date: today by default, up to a year back (or 30 days ahead for phone bookings). */
@@ -51,13 +52,14 @@ function closing_rows(string $date): array
     $rows = $stmt->fetchAll();
     // The invoice each booking is on, if any.
     $invoices = [];
-    $inv = db()->prepare('SELECT ib.booking_id, i.id, i.number, i.email_status, i.revision, i.data, w.status AS w_status, w.reason AS w_reason, w.error AS w_error
+    $inv = db()->prepare('SELECT ib.booking_id, i.id, i.number, i.email_status, i.emailed_to, i.emailed_at, i.revision, i.data, w.status AS w_status, w.reason AS w_reason, w.error AS w_error
         FROM invoice_bookings ib JOIN invoices i ON i.id = ib.invoice_id JOIN bookings b ON b.id = ib.booking_id
         LEFT JOIN whatsapp_messages w ON w.invoice_id = i.id WHERE b.slot_date = ?');
     $inv->execute([$date]);
     foreach ($inv->fetchAll() as $r) {
         $balance = (float) ((json_decode((string) $r['data'], true) ?: [])['balance'] ?? 0);
         $invoices[(int) $r['booking_id']] = ['id' => (int) $r['id'], 'number' => $r['number'], 'emailStatus' => $r['email_status'], 'revision' => (int) $r['revision'],
+            'emailedTo' => (string) $r['emailed_to'], 'emailedAt' => to_iso($r['emailed_at']),
             'review' => $r['w_status'] !== null ? ['status' => $r['w_status'], 'reason' => $r['w_reason'], 'error' => $r['w_error']] : null,
             // What is still due, and its Razorpay link (shown under the booking in Today's Closing).
             'balance' => $balance, 'payLink' => invoice_pay_link_to_array((int) $r['id'], $balance)];
@@ -79,7 +81,8 @@ function closing_rows(string $date): array
         $saved = $row['c_updated_at'] !== null;
         $b['closing'] = [
             'saved' => $saved,
-            'status' => $saved ? $row['c_status'] : ($row['status'] === 'cancelled' ? 'cancelled' : ''),
+            // A booking cancelled in the admin panel is always "Cancelled" here.
+            'status' => $row['status'] === 'cancelled' ? 'cancelled' : ($saved ? $row['c_status'] : ''),
             // What is still to pay at the studio: the price less a deposit paid online.
             'amount' => $saved && $row['c_amount'] !== null ? (float) $row['c_amount']
                 : ($saved ? null : ($b['price'] !== null ? max(0, $b['price'] - ($b['depositStatus'] === 'paid' ? (float) $b['deposit'] : 0)) : null)),
@@ -114,6 +117,7 @@ function closing_totals(array $rows, array $coursePayments): array
     $counts = ['completed' => 0, 'no_show' => 0, 'cancelled' => 0, 'none' => 0];
     $perMode = array_fill_keys(array_keys(PAYMENT_MODES), 0.0);
     $collected = 0.0;
+    $online = 0.0; // paid online (Razorpay): website checkout, booking links and invoice links
     $notPaid = [];
     $missing = [];
     foreach ($rows as $b) {
@@ -126,7 +130,12 @@ function closing_totals(array $rows, array $coursePayments): array
             $perMode[$c['mode']] += $c['amount'];
             $collected += $c['amount'];
         }
-        if ($c['status'] === 'completed' && !isset(PAYMENT_MODES[$c['mode']])) {
+        $paidOnline = ($b['depositStatus'] ?? '') === 'paid' ? (float) $b['deposit'] : 0.0;
+        if ($c['status'] !== 'cancelled') {
+            $online += $paidOnline;
+        }
+        $coveredOnline = $paidOnline > 0 && ($c['amount'] === null || (float) $c['amount'] <= 0);
+        if ($c['status'] === 'completed' && !isset(PAYMENT_MODES[$c['mode']]) && !$coveredOnline) {
             $notPaid[] = $b;
         }
     }
@@ -135,6 +144,7 @@ function closing_totals(array $rows, array $coursePayments): array
         'counts' => $counts,
         'collected' => $collected,
         'perMode' => $perMode,
+        'online' => $online,
         'notPaid' => $notPaid,
         'missing' => $missing,
         'courseTotal' => (float) $courseTotal,
@@ -204,6 +214,7 @@ function closing_day(array $input): array
             'counts' => $totals['counts'],
             'collected' => $totals['collected'],
             'perMode' => $totals['perMode'],
+            'online' => $totals['online'],
             'courseTotal' => $totals['courseTotal'],
             'grandTotal' => $totals['grandTotal'],
             'notPaidCount' => count($totals['notPaid']),
@@ -239,11 +250,25 @@ function save_closing(array $admin, array $input): array
     }
     $reference = clean_text(str_replace(["\r", "\n"], ' ', (string) ($input['reference'] ?? '')), 120);
     $note = clean_text(str_replace(["\r", "\n"], ' ', (string) ($input['note'] ?? '')), 500);
+    // "Cancelled" here cancels the booking itself (calendar, Upcoming Grooming, unpaid link).
+    // A booking paid online is cancelled from Upcoming Grooming, where the refund is chosen.
+    $cancelNow = $status === 'cancelled' && in_array($booking['status'], ['booked', 'pending'], true);
+    if ($cancelNow && ($booking['deposit_status'] ?? '') === 'paid') {
+        json_error('This booking was paid online. Please cancel it with "Cancel booking" in Upcoming Grooming, so you can choose the refund.');
+    }
     db()->prepare(
         'INSERT INTO booking_closing (booking_id, status, amount, mode, reference, note, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE status = VALUES(status), amount = VALUES(amount), mode = VALUES(mode), reference = VALUES(reference),
             note = VALUES(note), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)'
     )->execute([$booking['id'], $status, $amount, $mode, $reference, $note, $admin['email'], now_utc()]);
+
+    if ($cancelNow) {
+        cancel_booking_from_closing($admin, $booking);
+        $booking = find_booking((int) $booking['id']);
+    } elseif ($status !== 'cancelled' && $booking['status'] === 'cancelled' && !in_array($booking['deposit_status'] ?? '', ['refunded', 'partly_refunded'], true)) {
+        restore_cancelled_booking($admin, $booking);
+        $booking = find_booking((int) $booking['id']);
+    }
 
     // Completed and the payment mode chosen: the invoice is made (and emailed) once every pet of this booking is done.
     // A no-show keeps the deposit (Leena's rule); changing it back makes it "paid" again.
@@ -253,6 +278,11 @@ function save_closing(array $admin, array $input): array
     }
     $paidUp = $mode !== '' || ($amount !== null && $amount <= 0 && ($booking['deposit_status'] ?? '') === 'paid');
     $invoice = $status === 'completed' && $paidUp ? auto_invoice($admin, (int) $booking['id']) : null;
+    // An invoice that already exists follows the payment mode (paid at the studio, or a Razorpay link).
+    $existing = invoice_for_booking((int) $booking['id']);
+    if ($existing && !$invoice) {
+        refresh_invoice_payment((int) $existing['id']);
+    }
     $group = invoice_group_rows($booking['ref'], $booking['slot_date']);
     foreach (closing_rows($booking['slot_date']) as $row) {
         if ($row['id'] === (int) $booking['id']) {
@@ -331,7 +361,7 @@ function add_walkin(array $admin, array $input): array
     $force = !empty($input['force']) || $past;
     // Phone / WhatsApp bookings: one Razorpay payment link for the full price of every pet;
     // the times are held until it is paid.
-    $depositLink = !empty($input['depositLink']) && deposits_active() && !$past && $status === '';
+    $depositLink = ($mode === 'razorpay' || !empty($input['depositLink'])) && deposits_active() && !$past && $status === '';
     if ($depositLink && $phone === '' && $email === '') {
         json_error('To send a payment link, please enter the customer\'s phone number or email.');
     }
@@ -762,3 +792,33 @@ function get_daily_report(array $input): array
     }
     return ['report' => daily_report_meta($row) + ['html' => $row['html'], 'text' => $row['text_body']]];
 }
+
+/**
+ * "Cancelled" chosen in Today's Closing: the booking is cancelled like in Upcoming Grooming
+ * (calendar event removed, no longer in Upcoming Grooming, unpaid payment link cancelled),
+ * without emailing the customer.
+ */
+function cancel_booking_from_closing(array $admin, array $row): void
+{
+    db()->prepare("UPDATE bookings SET status = 'cancelled', cancelled_at = ?, cancelled_by = ?, admin_log = ? WHERE id = ?")
+        ->execute([now_utc(), $admin['email'], booking_log_entry($row, $admin, 'Cancelled in Today\'s Closing.'), $row['id']]);
+    $removed = caldav_remove_events('pawpad-booking-' . $row['id'] . '-', (string) $row['calendar_href'], parse_studio_date($row['slot_date']));
+    db()->prepare('UPDATE bookings SET calendar_status = ? WHERE id = ?')->execute([$removed ? 'removed' : 'remove_failed', $row['id']]);
+    forget_calendar_cache();
+    settle_deposit_on_cancel($row, 'keep');
+}
+
+/** "Cancelled" changed back in Today's Closing: the booking is on again (and back in the calendar). */
+function restore_cancelled_booking(array $admin, array $row): void
+{
+    db()->prepare("UPDATE bookings SET status = 'booked', cancelled_at = NULL, cancelled_by = '', admin_log = ? WHERE id = ?")
+        ->execute([booking_log_entry($row, $admin, 'Cancellation undone in Today\'s Closing.'), $row['id']]);
+    if (parse_studio_date($row['slot_date']) >= studio_today()) {
+        $pet = json_decode((string) $row['pet'], true) ?: [];
+        $href = add_booking_event(['id' => (int) $row['id'], 'ref' => $row['ref'], 'date' => $row['slot_date'], 'time' => $row['slot_time'], 'pet' => $pet, 'serviceTitle' => $row['service_title']],
+            (string) $row['customer_name'], (string) $row['customer_phone'], $row['customer_email'] ?: '(walk-in / phone)', (string) $row['notes']);
+        db()->prepare('UPDATE bookings SET calendar_href = ?, calendar_status = ? WHERE id = ?')->execute([$href, $href !== '' ? 'synced' : 'failed', $row['id']]);
+        forget_calendar_cache();
+    }
+}
+

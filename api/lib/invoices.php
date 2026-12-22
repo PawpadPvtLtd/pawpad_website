@@ -143,7 +143,7 @@ function invoice_draft(array $rows): array
         if ($matted > 0) {
             $lines[] = ['description' => 'Matted Dogs', 'detail' => 'Extra time for a matted coat' . ($pet !== '' ? ' · ' . $pet : ''), 'amount' => round(min($matted, $amount), 2)];
         }
-        if ($c['mode'] !== '' && $c['mode'] !== 'not_paid') {
+        if ($c['mode'] !== '' && $c['mode'] !== 'not_paid' && $c['mode'] !== 'razorpay') {
             $modes[$c['mode']] = closing_modes()[$c['mode']] . ($c['reference'] !== '' ? ' (ref ' . $c['reference'] . ')' : '');
         } elseif (!($deposit > 0 && $c['amount'] !== null && (float) $c['amount'] <= 0)) {
             $paidAll = false; // nothing left to pay when the deposit covered it all
@@ -335,7 +335,8 @@ function auto_invoice(array $admin, int $bookingId): ?array
     if (!$completed) {
         return null;
     }
-    $result = store_invoice($admin, invoice_draft($completed), null, true);
+    // Paid at the studio: emailed straight away (a receipt). Razorpay: staff send it with "Email invoice".
+    $result = store_invoice($admin, invoice_draft($completed), null, !invoice_uses_razorpay(array_column($completed, 'id')));
     $inv = $result['invoice'];
     return [
         'invoice' => $inv,
@@ -347,6 +348,32 @@ function auto_invoice(array $admin, int $bookingId): ?array
                 : (($result['review']['status'] ?? '') === 'failed' ? ' WhatsApp review request failed: ' . $result['review']['error'] . '.' : '')),
         'emailSent' => $result['emailSent'],
     ];
+}
+
+/**
+ * The payment part of an existing invoice follows Today's Closing (payment mode changed,
+ * paid online): paid / amount due is worked out again and the Razorpay link is made or
+ * cancelled. The items stay as they are; nothing is emailed.
+ */
+function refresh_invoice_payment(int $invoiceId): void
+{
+    $row = invoice_row($invoiceId);
+    $inv = invoice_to_array($row);
+    $ids = array_map('intval', $inv['bookingIds']);
+    $rows = array_values(array_filter(closing_rows((string) $inv['date']), function (array $b) use ($ids): bool {
+        return in_array((int) $b['id'], $ids, true);
+    }));
+    if (!$rows) {
+        return;
+    }
+    $draft = invoice_draft($rows);
+    $stmt = db()->prepare("SELECT COALESCE(SUM(deposit), 0) FROM bookings WHERE deposit_status = 'paid' AND id IN (" . implode(',', $ids) . ')');
+    $stmt->execute();
+    $totals = invoice_totals($inv['lines'], $draft['paidInFull'], (float) $stmt->fetchColumn());
+    $data = json_decode((string) $row['data'], true) ?: [];
+    $data = array_merge($data, $totals, ['paidInFull' => $draft['paidInFull'], 'payment' => $draft['paidInFull'] ? $draft['payment'] : '']);
+    db()->prepare('UPDATE invoices SET data = ?, updated_at = ? WHERE id = ?')->execute([json_encode($data, JSON_UNESCAPED_UNICODE), now_utc(), $invoiceId]);
+    ensure_invoice_payment_link(invoice_to_array(invoice_row($invoiceId)));
 }
 
 // ---------------------------------------------------------------------------
