@@ -439,6 +439,18 @@ function settle_booking_links_for_invoice(array $bookingIds, array $admin): void
     }
 }
 
+/** True when a booking of the invoice has the payment mode "Razorpay (online link)" in Today's Closing. */
+function invoice_uses_razorpay(array $bookingIds): bool
+{
+    $ids = array_values(array_filter(array_map('intval', $bookingIds)));
+    if (!$ids) {
+        return false;
+    }
+    $stmt = db()->prepare("SELECT COUNT(*) FROM booking_closing WHERE mode = 'razorpay' AND booking_id IN (" . implode(',', $ids) . ')');
+    $stmt->execute();
+    return (int) $stmt->fetchColumn() > 0;
+}
+
 /** The invoice's payment link that can still be paid, or null. */
 function invoice_pay_link_row(int $invoiceId): ?array
 {
@@ -456,7 +468,8 @@ function invoice_pay_link_row(int $invoiceId): ?array
 function ensure_invoice_payment_link(array $invoice): ?array
 {
     $current = invoice_pay_link_row((int) $invoice['id']);
-    if (!deposits_active() || $invoice['balance'] <= 0) {
+    // Only when the payment mode is "Razorpay (online link)"; cash, UPI etc. never get a link.
+    if (!deposits_active() || $invoice['balance'] <= 0 || !invoice_uses_razorpay($invoice['bookingIds'])) {
         if ($current) {
             cancel_payment_link($current);
         }
@@ -769,6 +782,8 @@ function settle_deposit_on_cancel(array $row, string $choice): array
             if ($p && $p['kind'] === 'link' && $p['status'] === 'created') {
                 razorpay_request('POST', '/v1/payment_links/' . rawurlencode($p['razorpay_id']) . '/cancel');
                 db()->prepare("UPDATE payments SET status = 'cancelled', updated_at = ? WHERE id = ?")->execute([now_utc(), $p['id']]);
+                // Every pet on that link stops waiting for it (the other pets are paid at the visit or by the invoice).
+                db()->prepare("UPDATE bookings SET deposit = NULL, deposit_status = '', status = IF(status = 'pending', 'booked', status) WHERE payment_ref = ?")->execute([$p['id']]);
             }
         }
         return ['text' => '', 'refunded' => false];

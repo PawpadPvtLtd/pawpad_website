@@ -5736,7 +5736,21 @@
   // TODAY'S CLOSING (Owner, Administrator, Manager)
   // -------------------------------------------------------------
   const CLOSING_STATUS_OPTIONS = [["completed", "Completed"], ["no_show", "No-show"], ["cancelled", "Cancelled"]];
-  const CLOSING_MODE_OPTIONS = [...PAYMENT_MODE_OPTIONS, ["not_paid", "Not paid"]];
+  const CLOSING_MODE_OPTIONS = [...PAYMENT_MODE_OPTIONS, ["razorpay", "Razorpay (online link)"], ["not_paid", "Not paid"]];
+
+  /** Today's Closing rows grouped by booking reference (pets of one booking together), in time order. */
+  function groupByRef(rows) {
+    const groups = [];
+    const byRef = {};
+    rows.forEach((b) => {
+      if (!byRef[b.ref]) {
+        byRef[b.ref] = [];
+        groups.push(byRef[b.ref]);
+      }
+      byRef[b.ref].push(b);
+    });
+    return groups;
+  }
 
   /** Grooming packages from the website content (for prices and the walk-in service list). */
   function groomingPackages() {
@@ -5778,6 +5792,7 @@
         address = (window.prompt(`Email address for ${booking.customer.name}:`) || "").trim();
         if (!address) return;
       }
+      if (invoice && invoice.emailStatus === "sent" && !window.confirm(`Invoice ${invoice.number} was already emailed${invoice.emailedTo ? ` to ${invoice.emailedTo}` : ""}. Send it again?`)) return;
       setBusy("email");
       const r = invoice
         ? await window.PawpadApi.call("email_invoice", { id: invoice.id, email: address })
@@ -5878,10 +5893,25 @@
       else timers.current[id] = setTimeout(() => save(id, values), 700);
     };
 
+    // Shared fields of a booking with several pets are saved on every pet.
+    const changeGroup = (group, patch, immediate) => {
+      group.forEach((b) => change(b.id, patch, immediate));
+      if (immediate && patch.mode !== undefined && group.some((b) => b.invoice)) setTimeout(() => load(), 900);
+    };
+    // "Cancelled" cancels the booking itself; changing it back puts it on again.
+    const changeStatus = (b, status) => {
+      if (status === "cancelled" && b.status !== "cancelled") {
+        if (!window.confirm(`Cancel ${b.pet.name || "this pet"}'s booking (${b.ref})? It is removed from the calendar and Upcoming Grooming, and an unpaid payment link is cancelled. The customer is not emailed.`)) return;
+      }
+      const reload = (status === "cancelled") !== (b.status === "cancelled");
+      change(b.id, { status }, true);
+      if (reload) setTimeout(() => load(), 1200);
+    };
+
     const isFuture = day && day.isFuture;
     const rows = day ? day.bookings : [];
     const totals = useMemo(() => {
-      const t = { completed: 0, no_show: 0, cancelled: 0, none: 0, collected: 0, perMode: { upi: 0, cash: 0, card: 0, bank_transfer: 0 }, notPaid: [] };
+      const t = { completed: 0, no_show: 0, cancelled: 0, none: 0, collected: 0, online: 0, perMode: { upi: 0, cash: 0, card: 0, bank_transfer: 0 }, notPaid: [] };
       rows.forEach((b) => {
         const f = forms[b.id] || closingForm(b);
         t[f.status || "none"] += 1;
@@ -5890,7 +5920,9 @@
           t.perMode[f.mode] += amount;
           t.collected += amount;
         }
-        if (f.status === "completed" && t.perMode[f.mode] === undefined) t.notPaid.push(b);
+        const paidOnline = b.depositStatus === "paid" ? Number(b.deposit) || 0 : 0;
+        if (f.status !== "cancelled") t.online += paidOnline;
+        if (f.status === "completed" && t.perMode[f.mode] === undefined && !(paidOnline > 0 && amount <= 0)) t.notPaid.push(b);
       });
       return t;
     }, [rows, forms]);
@@ -5961,51 +5993,77 @@
                 { style: { width: "100%", borderCollapse: "collapse", fontSize: "13px", textAlign: "left" } },
                 React.createElement("thead", null, React.createElement("tr", { style: { color: "var(--admin-text-muted)" } },
                   ["Time", "Customer / pet / service", "Status", "Amount (₹)", "Payment mode", "Reference", "Note", "", "Invoice"].map((h) => React.createElement("th", { key: h, style: cell }, h)))),
-                React.createElement("tbody", null, rows.map((b) => {
-                  const f = forms[b.id] || closingForm(b);
-                  const st = saveState[b.id];
-                  // Pets of one booking share one invoice and one payment link.
-                  const group = rows.filter((x) => x.ref === b.ref);
-                  const isFirst = group[0] === b;
-                  const isLast = group[group.length - 1] === b;
-                  const groupInvoice = group[0].invoice;
-                  const invoiceLink = groupInvoice && groupInvoice.balance > 0 && groupInvoice.payLink ? groupInvoice : null;
-                  const linkRow = !invoiceLink && group.find((x) => x.depositStatus === "awaiting" && x.payment && x.payment.linkUrl);
-                  return [React.createElement(
-                    "tr",
-                    { key: b.id, "data-closing": b.ref, style: { background: !f.status && !isFuture ? "rgba(220, 80, 60, 0.06)" : "transparent" } },
-                    React.createElement("td", { style: { ...cell, fontWeight: 600, whiteSpace: "nowrap" } }, formatSlotTime(b.time)),
-                    React.createElement("td", { style: { ...cell, minWidth: "190px" } },
-                      React.createElement("div", { style: { fontWeight: 600 } }, b.customer.name, b.source === "walkin" ? " · walk-in" : ""),
-                      React.createElement("div", null, `${b.pet.name || "Pet"}${b.pet.type ? ` (${b.pet.type})` : ""} — ${b.serviceTitle}`),
-                      React.createElement("div", { style: { fontSize: "11px", color: "var(--admin-text-faint)" } }, `Ref ${b.ref}${b.status === "cancelled" ? " · cancelled in the admin panel" : ""}`),
-                      b.depositStatus === "paid" && React.createElement("div", { "data-closing-deposit": b.ref, style: { fontSize: "11px", color: "var(--admin-success)" } }, `${formatRupees(b.deposit)} paid online: the amount is only what is left to pay (extras).`),
-                      b.depositStatus && b.depositStatus !== "paid" && React.createElement("div", { style: { fontSize: "11px", color: "var(--admin-text-muted)" } }, `${DEPOSIT_LABEL[b.depositStatus] || b.depositStatus} ${b.deposit != null ? formatRupees(b.deposit) : ""}`)),
-                    React.createElement("td", { style: cell },
-                      React.createElement("select", { className: "input-field", style: small, disabled: isFuture, "aria-label": `Status ${b.ref}`, value: f.status, onChange: (e) => change(b.id, { status: e.target.value }, true) },
-                        React.createElement("option", { value: "" }, "— choose —"),
-                        CLOSING_STATUS_OPTIONS.map(([v, l]) => React.createElement("option", { key: v, value: v }, l)))),
-                    React.createElement("td", { style: cell },
-                      React.createElement("input", { className: "input-field", style: { ...small, width: "90px" }, disabled: isFuture, inputMode: "decimal", "aria-label": `Amount ${b.ref}`, value: f.amount, onChange: (e) => change(b.id, { amount: e.target.value }) })),
-                    React.createElement("td", { style: cell },
-                      React.createElement("select", { className: "input-field", style: small, disabled: isFuture, "aria-label": `Payment mode ${b.ref}`, value: f.mode, onChange: (e) => change(b.id, { mode: e.target.value }, true) },
-                        React.createElement("option", { value: "" }, "— choose —"),
-                        CLOSING_MODE_OPTIONS.map(([v, l]) => React.createElement("option", { key: v, value: v }, l)))),
-                    React.createElement("td", { style: cell },
-                      React.createElement("input", { className: "input-field", style: { ...small, width: "110px" }, disabled: isFuture, "aria-label": `Reference ${b.ref}`, placeholder: "UTR / receipt", value: f.reference, onChange: (e) => change(b.id, { reference: e.target.value }) })),
-                    React.createElement("td", { style: cell },
-                      React.createElement("input", { className: "input-field", style: { ...small, width: "140px" }, disabled: isFuture, "aria-label": `Note ${b.ref}`, value: f.note, onChange: (e) => change(b.id, { note: e.target.value }) })),
-                    React.createElement("td", { style: { ...cell, fontSize: "11px", whiteSpace: "nowrap", color: st && st.startsWith("⚠️") ? "var(--admin-danger)" : "var(--admin-text-faint)" }, "data-save-state": st || "" },
-                      st === "saving" ? "Saving…" : st === "saved" ? "Saved ✓" : st || ""),
-                    React.createElement("td", { style: cell },
-                      isFirst
-                        ? React.createElement(InvoiceActions, { booking: b, invoice: b.invoice, canMake: !isFuture && group.some((x) => (forms[x.id] || closingForm(x)).status === "completed"), onOpen: setInvoiceOpen, onNotice: setNotice, onChanged: () => load() })
-                        : React.createElement("span", { "data-same-invoice": b.ref, style: { fontSize: "11px", color: "var(--admin-text-faint)" } }, `One invoice for all ${group.length} pets (on ${group[0].pet.name || "the first pet"}'s row)`))
-                  ), isLast && (linkRow || invoiceLink) && React.createElement("tr", { key: `link-${b.ref}` },
-                    React.createElement("td", { colSpan: 9, style: { padding: "0 6px 12px" } },
+                React.createElement("tbody", null, groupByRef(rows).map((group) => {
+                  // Pets of one booking: one header with the shared payment mode, reference and note,
+                  // then a row per pet (status and amount), then the payment strip.
+                  const first = group[0];
+                  const multi = group.length > 1;
+                  const allCancelled = group.every((x) => x.status === "cancelled");
+                  const groupInvoice = first.invoice;
+                  const invoiceLink = !allCancelled && groupInvoice && groupInvoice.balance > 0 && groupInvoice.payLink ? groupInvoice : null;
+                  const linkRow = !invoiceLink && group.find((x) => x.status !== "cancelled" && x.depositStatus === "awaiting" && x.payment && x.payment.linkUrl && x.payment.status === "created");
+                  const shared = forms[first.id] || closingForm(first);
+                  const invoiceCell = React.createElement(InvoiceActions, { booking: first, invoice: groupInvoice, canMake: !isFuture && group.some((x) => (forms[x.id] || closingForm(x)).status === "completed"), onOpen: setInvoiceOpen, onNotice: setNotice, onChanged: () => load() });
+                  const modeSelect = (b, f) => React.createElement("select", { className: "input-field", style: small, disabled: isFuture, "aria-label": `Payment mode ${b.ref}`, value: f.mode, onChange: (e) => changeGroup(multi ? group : [b], { mode: e.target.value }, true) },
+                    React.createElement("option", { value: "" }, "— choose —"),
+                    CLOSING_MODE_OPTIONS.map(([v, l]) => React.createElement("option", { key: v, value: v }, l)));
+                  const refInput = (b, f) => React.createElement("input", { className: "input-field", style: { ...small, width: "110px" }, disabled: isFuture, "aria-label": `Reference ${b.ref}`, placeholder: "UTR / receipt", value: f.reference, onChange: (e) => changeGroup(multi ? group : [b], { reference: e.target.value }) });
+                  const noteInput = (b, f) => React.createElement("input", { className: "input-field", style: { ...small, width: "140px" }, disabled: isFuture, "aria-label": `Note ${b.ref}`, value: f.note, onChange: (e) => changeGroup(multi ? group : [b], { note: e.target.value }) });
+                  const stateCell = (ids) => {
+                    const states = ids.map((id) => saveState[id]).filter(Boolean);
+                    const err = states.find((x) => x.startsWith("⚠️"));
+                    const st = err || (states.includes("saving") ? "saving" : states.includes("saved") ? "saved" : "");
+                    return React.createElement("td", { style: { ...cell, fontSize: "11px", whiteSpace: "nowrap", color: err ? "var(--admin-danger)" : "var(--admin-text-faint)" }, "data-save-state": st },
+                      st === "saving" ? "Saving…" : st === "saved" ? "Saved ✓" : st);
+                  };
+                  const groupStyle = multi ? { borderLeft: "3px solid var(--admin-gold)" } : {};
+                  const petRow = (b) => {
+                    const f = forms[b.id] || closingForm(b);
+                    const cancelled = b.status === "cancelled";
+                    return React.createElement(
+                      "tr",
+                      { key: b.id, "data-closing": b.ref, "data-pet-row": multi ? b.id : undefined, style: { background: cancelled ? "rgba(120,120,120,0.06)" : !f.status && !isFuture ? "rgba(220, 80, 60, 0.06)" : multi ? "rgba(176,138,79,0.03)" : "transparent", opacity: cancelled ? 0.65 : 1 } },
+                      React.createElement("td", { style: { ...cell, ...groupStyle, fontWeight: 600, whiteSpace: "nowrap" } }, formatSlotTime(b.time)),
+                      React.createElement("td", { style: { ...cell, minWidth: "190px" } },
+                        !multi && React.createElement("div", { style: { fontWeight: 600 } }, b.customer.name, b.source === "walkin" ? " · walk-in" : ""),
+                        React.createElement("div", { style: multi ? { fontWeight: 600 } : null }, `${b.pet.name || "Pet"}${b.pet.type ? ` (${b.pet.type})` : ""} — ${b.serviceTitle}`),
+                        !multi && React.createElement("div", { style: { fontSize: "11px", color: "var(--admin-text-faint)" } }, `Ref ${b.ref}`),
+                        cancelled && React.createElement("div", { style: { fontSize: "11px", color: "var(--admin-danger)", fontWeight: 600 } }, "Cancelled: removed from the calendar and Upcoming Grooming"),
+                        !cancelled && b.depositStatus === "paid" && React.createElement("div", { "data-closing-deposit": b.ref, style: { fontSize: "11px", color: "var(--admin-success)" } }, `${formatRupees(b.deposit)} paid online: the amount is only what is left to pay (extras).`),
+                        !cancelled && b.depositStatus && b.depositStatus !== "paid" && React.createElement("div", { style: { fontSize: "11px", color: "var(--admin-text-muted)" } }, `${DEPOSIT_LABEL[b.depositStatus] || b.depositStatus} ${b.deposit != null ? formatRupees(b.deposit) : ""}`)),
+                      React.createElement("td", { style: cell },
+                        React.createElement("select", { className: "input-field", style: small, disabled: isFuture, "aria-label": `Status ${b.ref}`, value: f.status, onChange: (e) => changeStatus(b, e.target.value) },
+                          React.createElement("option", { value: "" }, "— choose —"),
+                          CLOSING_STATUS_OPTIONS.map(([v, l]) => React.createElement("option", { key: v, value: v }, l)))),
+                      React.createElement("td", { style: cell },
+                        React.createElement("input", { className: "input-field", style: { ...small, width: "90px" }, disabled: isFuture, inputMode: "decimal", "aria-label": `Amount ${b.ref}`, value: f.amount, onChange: (e) => change(b.id, { amount: e.target.value }) })),
+                      multi
+                        ? React.createElement("td", { colSpan: 3, style: { ...cell, fontSize: "11px", color: "var(--admin-text-faint)" } }, "Payment, reference and note: shared, above")
+                        : [React.createElement("td", { key: "m", style: cell }, modeSelect(b, f)), React.createElement("td", { key: "r", style: cell }, refInput(b, f)), React.createElement("td", { key: "n", style: cell }, noteInput(b, f))],
+                      stateCell([b.id]),
+                      React.createElement("td", { style: cell }, multi ? null : invoiceCell)
+                    );
+                  };
+                  const header = multi && React.createElement("tr", { key: `group-${first.ref}`, "data-group": first.ref, style: { background: "rgba(176,138,79,0.09)" } },
+                    React.createElement("td", { colSpan: 2, style: { ...cell, ...groupStyle } },
+                      React.createElement("div", { style: { fontWeight: 700 } }, first.customer.name, first.source === "walkin" ? " · walk-in" : ""),
+                      React.createElement("div", { style: { fontSize: "11px", color: "var(--admin-text-muted)" } }, `Ref ${first.ref} · ${group.length} pets · one invoice`)),
+                    React.createElement("td", { style: cell }),
+                    React.createElement("td", { style: { ...cell, fontSize: "12px", fontWeight: 600, whiteSpace: "nowrap" } }, (() => {
+                      const sum = group.reduce((acc, x) => acc + (parseFloat(String((forms[x.id] || closingForm(x)).amount).replace(/,/g, "")) || 0), 0);
+                      return sum > 0 ? `Total ${formatRupees(sum)}` : "";
+                    })()),
+                    React.createElement("td", { style: cell }, modeSelect(first, shared)),
+                    React.createElement("td", { style: cell }, refInput(first, shared)),
+                    React.createElement("td", { style: cell }, noteInput(first, shared)),
+                    stateCell(group.map((x) => x.id)),
+                    React.createElement("td", { style: cell }, invoiceCell));
+                  const strip = (linkRow || invoiceLink) && React.createElement("tr", { key: `link-${first.ref}` },
+                    React.createElement("td", { colSpan: 9, style: { padding: "0 6px 12px", ...groupStyle } },
                       invoiceLink
-                        ? React.createElement(RowPaymentLink, { booking: group[0], pets: group, invoice: invoiceLink, total: invoiceLink.payLink.amount, onNotice: setNotice, onChanged: () => load() })
-                        : React.createElement(RowPaymentLink, { booking: linkRow, pets: group, total: group.reduce((sum, x) => sum + (Number(x.deposit) || 0), 0), onNotice: setNotice, onChanged: () => load() })))];
+                        ? React.createElement(RowPaymentLink, { booking: first, pets: group, invoice: invoiceLink, total: invoiceLink.payLink.amount, onNotice: setNotice, onChanged: () => load() })
+                        : React.createElement(RowPaymentLink, { booking: linkRow, pets: group, total: group.filter((x) => x.status !== "cancelled").reduce((sum, x) => sum + (Number(x.deposit) || 0), 0), onNotice: setNotice, onChanged: () => load() })));
+                  return [header, ...group.map(petRow), strip];
                 }))
               )
             ),
@@ -6018,6 +6076,7 @@
           totals.none > 0 && React.createElement("span", { style: { color: "var(--admin-danger)", fontWeight: 600 } }, `No status: ${totals.none}`),
           PAYMENT_MODE_OPTIONS.map(([v, l]) => React.createElement("span", { key: v }, `${l}: ${formatRupees(totals.perMode[v])}`)),
           React.createElement("strong", null, `Grooming collected: ${formatRupees(totals.collected)}`),
+          React.createElement("span", { "data-online-total": true }, `Paid online (Razorpay): ${formatRupees(totals.online)}`),
           totals.notPaid.length > 0 && React.createElement("span", { style: { color: "var(--admin-danger)" } }, `Not paid: ${totals.notPaid.map((b) => `${formatSlotTime(b.time)} ${b.customer.name}`).join(", ")}`)
         )
       ),
@@ -6105,7 +6164,7 @@
     const submit = async () => {
       setSaving(true);
       setError("");
-      const payload = { ...form, send: send && Boolean(form.customer.email) };
+      const payload = { ...form, send: false };
       const r = await window.PawpadApi.call("save_invoice", invoice ? { id: invoice.id, ...payload } : { bookingId, ...payload });
       setSaving(false);
       if (!r.ok) return setError((r.data && r.data.error) || "The invoice could not be saved.");
@@ -6149,15 +6208,14 @@
             React.createElement("label", { style: { display: "flex", gap: "6px", alignItems: "center" } },
               React.createElement("input", { type: "checkbox", checked: form.paidInFull, onChange: (e) => setForm((f) => ({ ...f, paidInFull: e.target.checked })) }), "Paid in full"),
             form.paidInFull && input(form.payment, (v) => setForm((f) => ({ ...f, payment: v })), { "aria-label": "How it was paid", placeholder: "e.g. Paid by UPI", style: { maxWidth: "260px" } })),
-          React.createElement("label", { style: { display: "flex", gap: "8px", alignItems: "center", fontSize: "13px", opacity: form.customer.email ? 1 : 0.5 } },
-            React.createElement("input", { type: "checkbox", checked: send && Boolean(form.customer.email), disabled: !form.customer.email, onChange: (e) => setSend(e.target.checked), "aria-label": "Email the invoice" }),
-            form.customer.email ? `Email the invoice (PDF) to ${form.customer.email} from info@pawpad.in` : "No email address: after saving, download the PDF and share it on WhatsApp.")),
+          React.createElement("p", { style: { fontSize: "12px", color: "var(--admin-text-muted)" } },
+            form.customer.email ? `Saving doesn't email anything. Afterwards, use "Email invoice" to send it to ${form.customer.email}.` : "No email address: after saving, download the PDF and share it on WhatsApp.")),
         error && React.createElement("p", { role: "alert", style: { color: "var(--admin-danger)", fontWeight: 600, fontSize: "13px" } }, error),
         React.createElement("div", { style: { display: "flex", justifyContent: "flex-end", gap: "10px", flexWrap: "wrap" } },
           React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", onClick: onClose }, "Close"),
           invoice && React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", onClick: async () => { const e = await downloadInvoicePdf(invoice.id); if (e) setError(e); } }, "Download PDF"),
           form && React.createElement("button", { type: "button", className: "btn-admin btn-admin-primary", disabled: saving, onClick: submit },
-            saving ? "Saving…" : invoice ? "Save changes" : "Make invoice"))
+            saving ? "Saving…" : invoice ? "Save changes" : "Save invoice"))
       )
     );
   }
@@ -6172,6 +6230,10 @@
         : null;
     }
     const resend = async () => {
+      if (invoice.emailStatus === "sent") {
+        const when = invoice.emailedAt ? new Date(invoice.emailedAt).toLocaleString("en-IN", { hour: "numeric", minute: "2-digit", day: "numeric", month: "short" }) : "";
+        if (!window.confirm(`Invoice ${invoice.number} was already emailed${invoice.emailedTo ? ` to ${invoice.emailedTo}` : ""}${when ? ` (${when})` : ""}. Send it again?`)) return;
+      }
       const r = await window.PawpadApi.call("email_invoice", { id: invoice.id });
       onNotice(r.ok ? `✓ Invoice ${invoice.number} emailed again.` : "⚠️ " + ((r.data && r.data.error) || "Not sent."));
       if (r.ok) onChanged();
@@ -6195,7 +6257,7 @@
         : React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: small, "data-send-review": invoice.number, onClick: () => setConfirmReview(true) }, "Send WhatsApp review")),
       React.createElement("div", { style: { display: "flex", gap: "4px", flexWrap: "wrap" } },
         React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: small, onClick: async () => { const e = await downloadInvoicePdf(invoice.id); if (e) onNotice("⚠️ " + e); } }, "PDF"),
-        invoice.emailStatus !== "no_email" && React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: small, onClick: resend }, "Email again"),
+        invoice.emailStatus !== "no_email" && React.createElement("button", { type: "button", className: invoice.emailStatus === "sent" ? "btn-admin btn-admin-secondary" : "btn-admin btn-admin-primary", style: small, "data-email-invoice": invoice.number, onClick: resend }, invoice.emailStatus === "sent" ? "Email again" : "Email invoice"),
         React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: small, onClick: () => onOpen({ invoiceId: invoice.id }) }, "Edit")));
   }
 
@@ -6271,7 +6333,7 @@
       setPet(i, pkg ? { serviceId: pkg.key, serviceTitle: pkg.title, amount: typeof pkg.priceNum === "number" ? String(pkg.priceNum) : pets[i].amount } : { serviceId: "", serviceTitle: "" });
     };
     const total = pets.reduce((sum, p) => sum + (Number(String(p.amount).replace(/,/g, "")) || 0), 0);
-    const withLink = Boolean(f.depositLink && day && day.depositsActive && f.status === "");
+    const withLink = Boolean(f.mode === "razorpay" && day && day.depositsActive && f.status === "");
 
     const submit = async (e, force) => {
       if (e) e.preventDefault();
@@ -6280,7 +6342,7 @@
       if (missing >= 0) return setError(pets.length > 1 ? `Please choose the start time for pet ${missing + 1}.` : "Please choose the start time.");
       setSaving(true);
       setError("");
-      const result = await window.PawpadApi.call("add_walkin", { ...f, pets, depositLink: withLink, date, force: Boolean(force) });
+      const result = await window.PawpadApi.call("add_walkin", { ...f, pets, depositLink: false, date, force: Boolean(force) });
       setSaving(false);
       if (!result.ok) {
         if (result.data && result.data.clash) return setClash(result.data.clash);
@@ -6340,22 +6402,22 @@
       React.createElement("label", { "data-walkin-optin": true, style: { display: "flex", gap: "8px", alignItems: "center", fontSize: "13px" } },
         React.createElement("input", { type: "checkbox", checked: f.whatsappOptIn, onChange: (e) => set({ whatsappOptIn: e.target.checked }), "aria-label": "Customer agreed to WhatsApp messages" }),
         "The customer agreed to WhatsApp messages (Leena's review request is sent after the visit)."),
-      day && day.depositsActive && f.status === "" && React.createElement("label", { "data-deposit-option": true, style: { display: "flex", gap: "8px", alignItems: "center", fontSize: "13px" } },
-        React.createElement("input", { type: "checkbox", checked: f.depositLink, onChange: (e) => set({ depositLink: e.target.checked }), "aria-label": "Send a payment link" }),
-        `Make a Razorpay payment link for the full price${pets.length > 1 ? " of all the pets (one link)" : " of the service"}. It is sent only when you click Email Payment Link (or WhatsApp / copy it) on the booking row. The time is held ${day.linkHours} hour${day.linkHours === 1 ? "" : "s"} and confirmed once paid.`),
-      day && day.depositsActive && f.status === "" && React.createElement("p", { "data-link-hint": true, style: { fontSize: "12px", color: "var(--admin-text-muted)", margin: "-6px 0 0 24px" } },
-        "Customer already at the studio? Untick this: the invoice will carry the payment link, for the final amount including any extras."),
+
       React.createElement("div", { style: { display: "flex", gap: "12px", flexWrap: "wrap" } },
         React.createElement("div", { style: { minWidth: "140px" } },
           React.createElement("label", { style: label, htmlFor: "walkin-mode" }, "Payment mode"),
           React.createElement("select", { id: "walkin-mode", className: "input-field", value: f.mode, onChange: (e) => set({ mode: e.target.value }) },
             React.createElement("option", { value: "" }, "— choose —"),
-            CLOSING_MODE_OPTIONS.map(([v, l]) => React.createElement("option", { key: v, value: v }, l)))),
+            CLOSING_MODE_OPTIONS.filter(([v]) => v !== "razorpay" || (day && day.depositsActive)).map(([v, l]) => React.createElement("option", { key: v, value: v }, l)))),
         !isFuture && React.createElement("div", { style: { minWidth: "140px" } },
           React.createElement("label", { style: label, htmlFor: "walkin-status" }, "Status"),
           React.createElement("select", { id: "walkin-status", className: "input-field", value: f.status, onChange: (e) => set({ status: e.target.value }) },
             React.createElement("option", { value: "" }, "— not yet —"),
             CLOSING_STATUS_OPTIONS.map(([v, l]) => React.createElement("option", { key: v, value: v }, l))))),
+      f.mode === "razorpay" && React.createElement("p", { "data-razorpay-hint": true, style: { fontSize: "12px", color: "var(--admin-text-muted)", marginTop: "-4px" } },
+        withLink
+          ? `A Razorpay link for the full price${pets.length > 1 ? " of all the pets" : ""} is made now and holds the time ${day.linkHours} hour${day.linkHours === 1 ? "" : "s"}. Nothing is sent until you click Email Payment Link (or WhatsApp / Copy link) under the booking.`
+          : "The invoice will carry the Razorpay link for the final amount (extras included). Send it with Email invoice."),
       clash && React.createElement("div", { role: "alert", "data-clash": true, style: { border: "1px solid var(--admin-danger)", borderRadius: "8px", padding: "10px 12px", fontSize: "13px" } },
         React.createElement("p", { style: { color: "var(--admin-danger)", fontWeight: 600, marginBottom: "8px" } }, `⚠️ This time clashes: ${clash}.`),
         React.createElement("button", { type: "button", className: "btn-admin btn-admin-danger", disabled: saving, onClick: () => submit(null, true) }, "Book anyway")),

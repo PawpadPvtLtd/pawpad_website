@@ -23,23 +23,26 @@ of the service online when they book.
 - **Website:** the customer pays in the Razorpay window at checkout. The time is held for
   **15 minutes** while they pay. If they close the window, pressing the button again opens
   the same payment. Unpaid, the time is released.
-- **Phone and WhatsApp bookings (walk-in form):** Today's Closing → **+ Add walk-in / phone booking**.
-  For a customer with several pets, click **+ Add another pet**: each pet has its own service,
-  start time and Matted tick, and gets its own row; they share one booking reference, **one
-  payment link for the total** and one invoice. Keep **Make a Razorpay payment link** ticked.
-  The link is **not sent automatically**. In the **Waiting for payment** strip under the
-  booking's rows, use **Email Payment Link** (sent from info@pawpad.in with the link and each
-  pet; if the booking has no email you're asked for one), **WhatsApp** or **Copy link**.
-  The time is held for **2 hours** (never past the first appointment). Once paid, the booking
-  is confirmed: calendar event, and email if there is an address.
-- **The invoice carries the final payment link.** When an invoice is made or emailed and money
-  is still due (for example extras added on the invoice), the server makes a Razorpay link for
-  exactly the **amount due**, puts it in the invoice email and on the PDF ("Pay online"), and
-  **cancels** any older unpaid booking link, so the customer can't pay the wrong amount. Today's
-  Closing then shows the strip with the invoice amount (**Email invoice + link**, WhatsApp, Copy
-  link, Check payment). Once paid, the invoice is marked "Paid online via Razorpay", emailed again
-  as a receipt, and the pets show as paid online. A customer already at the studio: untick the
-  payment link in the walk-in form; the invoice brings the link.
+- **The payment mode decides whether Razorpay is used.** In the walk-in form and in Today's Closing,
+  choose **Razorpay (online link)** to be paid online. Cash, UPI, Card and Bank transfer never
+  create a Razorpay link (and cancel an old unpaid one).
+  - Phone booking for later, with **Razorpay (online link)** and no status yet: a link for the full
+    price (all pets, one link) is made and holds the time for **2 hours**. Nothing is sent until you
+    click **Email Payment Link** (from info@pawpad.in), **WhatsApp** or **Copy link** in the
+    "Waiting for payment" strip under the booking.
+  - When the visit is **Completed** with Razorpay, the invoice is made (not emailed) and carries a
+    link for exactly the **amount due**, extras included; the older booking link is cancelled.
+    Send it with **Email invoice** ("Email invoice + link" in the strip). The PDF shows "Pay online".
+  - Paid at the studio (Cash, UPI, Card, Bank transfer): the invoice is marked paid and emailed as
+    a receipt, as before. Changing the mode later updates the invoice (and its link).
+- **Invoices:** the invoice window only saves (**Save invoice**); use **Email invoice** afterwards.
+  If it was already emailed, you're asked before it is sent again.
+- **Several pets in one booking** show as one group in Today's Closing: one header with the shared
+  payment mode, reference and note, then each pet with its own status and amount, one invoice.
+- **Cancelled:** choosing Cancelled in Today's Closing cancels the booking (removed from the
+  calendar and Upcoming Grooming, unpaid link cancelled, no email to the customer); changing it
+  back puts it on again. A booking paid online is cancelled with **Cancel booking** in Upcoming
+  Grooming (to choose the refund). Cancelled there, it shows as Cancelled in Today's Closing.
 - **Paid but still showing as unpaid?** Today's Closing asks Razorpay directly whenever it
   opens, and **Check payment** on the row asks again. A walk-in that pays after its time was
   released is still booked (a clash shows on the timeline), and an amount already typed in the
