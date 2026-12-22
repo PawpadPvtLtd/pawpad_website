@@ -23,12 +23,19 @@ of the service online when they book.
 - **Website:** the customer pays in the Razorpay window at checkout. The time is held for
   **15 minutes** while they pay. If they close the window, pressing the button again opens
   the same payment. Unpaid, the time is released.
-- **Phone and WhatsApp bookings:** Today's Closing → **+ Add walk-in / phone booking** →
-  keep **Send a Razorpay payment link** ticked. The link is for the full price of the
-  chosen service (or the amount typed). The time is held for **2 hours**. Razorpay sends the
-  link by SMS (and email, if one is entered). You can also **Copy link** or
-  **Send on WhatsApp**. Once paid, the booking is confirmed: calendar event, and email if
-  there is an address.
+- **Phone and WhatsApp bookings (walk-in form):** Today's Closing → **+ Add walk-in / phone booking**.
+  For a customer with several pets, click **+ Add another pet**: each pet has its own service,
+  start time and Matted tick, and gets its own row; they share one booking reference, **one
+  payment link for the total** and one invoice. Keep **Make a Razorpay payment link** ticked.
+  The link is **not sent automatically**. On the booking row, next to Make invoice, use
+  **Email Payment Link** (Razorpay emails it; if the booking has no email you're asked for one
+  and it goes from info@), **Send on WhatsApp** or **Copy link**. The time is held for **2 hours**
+  (never past the first appointment). Once paid, the booking is confirmed: calendar event, and
+  email if there is an address.
+- **Paid but still showing as unpaid?** Today's Closing asks Razorpay directly whenever it
+  opens, and **Check payment** on the row asks again. A walk-in that pays after its time was
+  released is still booked (a clash shows on the timeline), and an amount already typed in the
+  closing is reduced by what was paid online.
 
 Nothing changes until the Razorpay keys are on the server. Without them, bookings work
 as before (payment at the studio).

@@ -229,7 +229,7 @@ function create_razorpay_order(float $amount, string $receipt, array $notes): st
  * A Razorpay payment link (phone / WhatsApp bookings, boarding). Razorpay also sends it
  * by SMS / email when a number or address is given. Returns ['id', 'url'] or null.
  */
-function create_razorpay_link(float $amount, string $description, array $customer, DateTimeImmutable $expires, string $reference, array $notes): ?array
+function create_razorpay_link(float $amount, string $description, array $customer, DateTimeImmutable $expires, string $reference, array $notes, bool $notify = true): ?array
 {
     $cust = array_filter(['name' => $customer['name'] ?? '', 'contact' => $customer['phone'] ?? '', 'email' => $customer['email'] ?? '']);
     $r = razorpay_request('POST', '/v1/payment_links', [
@@ -238,7 +238,8 @@ function create_razorpay_link(float $amount, string $description, array $custome
         'accept_partial' => false,
         'description' => substr($description, 0, 2048),
         'customer' => $cust ?: new stdClass(),
-        'notify' => ['sms' => !empty($cust['contact']), 'email' => !empty($cust['email'])],
+        // Walk-ins: nothing is sent until staff click "Email Payment Link" (or copy / WhatsApp it).
+        'notify' => ['sms' => $notify && !empty($cust['contact']), 'email' => $notify && !empty($cust['email'])],
         'reminder_enable' => false,
         'expire_by' => $expires->getTimestamp(),
         'reference_id' => substr($reference, 0, 40),
@@ -299,6 +300,98 @@ function razorpay_refund(array $payment, float $amount, string $reason): string
 }
 
 // ---------------------------------------------------------------------------
+// Payment links: ask Razorpay directly (in case its notice didn't arrive)
+// ---------------------------------------------------------------------------
+
+/**
+ * Asks Razorpay whether a payment link was paid and, if so, confirms it like the webhook
+ * would. Returns true when the link turned out to be paid.
+ */
+function sync_link_payment(array $p): bool
+{
+    if ($p['kind'] !== 'link' || !in_array($p['status'], ['created', 'expired'], true) || !deposits_active()) {
+        return false;
+    }
+    $r = razorpay_request('GET', '/v1/payment_links/' . rawurlencode((string) $p['razorpay_id']));
+    if ($r['status'] !== 200 || ($r['data']['status'] ?? '') !== 'paid') {
+        return false;
+    }
+    $paymentId = '';
+    foreach ($r['data']['payments'] ?? [] as $pay) {
+        if (in_array($pay['status'] ?? '', ['captured', 'authorized'], true) && !empty($pay['payment_id'])) {
+            $paymentId = (string) $pay['payment_id'];
+        }
+    }
+    // Checked once more on Razorpay before confirming (finalize_payment checks it too).
+    if ($paymentId === '' || !razorpay_payment_captured($paymentId, (float) $p['amount'])) {
+        return false;
+    }
+    finalize_payment((int) $p['id'], $paymentId);
+    return true;
+}
+
+/** Today's Closing: the day's walk-in / phone payment links that still look unpaid are checked with Razorpay. */
+function sync_day_link_payments(string $date): void
+{
+    if (!deposits_active()) {
+        return;
+    }
+    $stmt = db()->prepare("SELECT DISTINCT p.* FROM payments p JOIN bookings b ON b.payment_ref = p.id
+        WHERE b.slot_date = ? AND p.kind = 'link' AND p.status IN ('created', 'expired') AND p.created_at > ?");
+    $stmt->execute([$date, gmdate('Y-m-d H:i:s', time() - 7 * 86400)]);
+    foreach (array_slice($stmt->fetchAll(), 0, 10) as $p) {
+        sync_link_payment($p);
+    }
+}
+
+/**
+ * Staff: email a booking's payment link to the customer again. Razorpay sends it when the
+ * link has the customer's email; otherwise (or if Razorpay refuses) it goes from info@.
+ * An email typed here is also saved on the booking.
+ */
+function resend_payment_link(array $admin, array $input): array
+{
+    $row = find_booking((int) ($input['id'] ?? 0));
+    $p = !empty($row['payment_ref']) ? payment_row((int) $row['payment_ref']) : null;
+    if (!$p || $p['kind'] !== 'link') {
+        json_error('This booking has no payment link.');
+    }
+    if (sync_link_payment($p)) {
+        json_error('This link has already been paid. The booking is now confirmed; reload the page.');
+    }
+    $p = payment_row((int) $p['id']);
+    if ($p['status'] !== 'created' || strtotime((string) $p['hold_until'] . ' UTC') <= time()) {
+        json_error('This payment link has expired. Add the booking again to make a new link.');
+    }
+    $email = clean_text($input['email'] ?? '', 255) ?: (string) $row['customer_email'];
+    if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        json_error('Please enter the customer\'s email address.');
+    }
+    if ($email !== $row['customer_email']) {
+        db()->prepare('UPDATE bookings SET customer_email = ? WHERE ref = ? AND slot_date = ?')->execute([$email, $row['ref'], $row['slot_date']]);
+    }
+    $via = 'Razorpay';
+    $r = $email === $row['customer_email']
+        ? razorpay_request('POST', '/v1/payment_links/' . rawurlencode((string) $p['razorpay_id']) . '/notify_by/email')
+        : ['status' => 0];
+    if ($r['status'] < 200 || $r['status'] >= 300) {
+        $via = 'info@pawpad.in';
+        $until = (new DateTimeImmutable((string) $p['hold_until'], new DateTimeZone('UTC')))->setTimezone(studio_tz());
+        $mail = send_mail('info', $email, (string) $row['customer_name'], 'Your Pawpad payment link (' . $row['ref'] . ')',
+            'Dear ' . $row['customer_name'] . ",\n\nPlease pay " . inr((float) $p['amount']) . ' to confirm your Pawpad booking ' . $row['ref']
+            . ' on ' . friendly_slot($row['slot_date'], $row['slot_time']) . ":\n\n" . $p['link_url'] . "\n\n"
+            . 'The link is valid until ' . $until->format('g:i A, j M') . ".\n\n"
+            . 'For any questions, WhatsApp us on ' . STUDIO_WHATSAPP . ".\n\nWarm regards,\nPawpad Grooming Studio\nhttps://pawpad.in\n");
+        if (!$mail['sent']) {
+            json_error('The email could not be sent: ' . $mail['error'], 502);
+        }
+    }
+    db()->prepare('UPDATE bookings SET admin_log = ? WHERE id = ?')
+        ->execute([booking_log_entry($row, $admin, 'Payment link emailed to ' . $email . ' (by ' . $via . ').'), $row['id']]);
+    return ['sentTo' => $email, 'via' => $via];
+}
+
+// ---------------------------------------------------------------------------
 // Holds that ran out
 // ---------------------------------------------------------------------------
 
@@ -312,6 +405,10 @@ function expire_payment_holds(): void
     $stmt = db()->prepare("SELECT * FROM payments WHERE status = 'created' AND hold_until <= ?");
     $stmt->execute([$now]);
     foreach ($stmt->fetchAll() as $p) {
+        // A payment link may have been paid without Razorpay's notice reaching us: ask first.
+        if ($p['kind'] === 'link' && sync_link_payment($p)) {
+            continue;
+        }
         db()->prepare("UPDATE payments SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'created'")->execute([$now, $p['id']]);
         if ($p['purpose'] === 'boarding') {
             $b = db()->prepare("SELECT * FROM boarding_requests WHERE id = ? AND status = 'awaiting_deposit'");
@@ -382,7 +479,9 @@ function confirm_paid_bookings(array $p): array
             $pdo->beginTransaction();
             lock_schedule_day($pdo, $row['slot_date']);
             $schedule = day_schedules([$row['slot_date']], true, null, (int) $row['id'])[$row['slot_date']];
-            $fit = plan_fit($schedule, service_plan($row['service_id']), hm_to_min($row['slot_time']));
+            // A walk-in / phone booking is kept even if its time was taken meanwhile: the team
+            // arranged it with the customer (a clash shows on the timeline, as with "Book anyway").
+            $fit = plan_fit($schedule, service_plan($row['service_id']), hm_to_min($row['slot_time']), [], ($row['source'] ?? '') === 'walkin');
             if ($fit['segments'] !== null) {
                 $pdo->prepare('DELETE FROM booking_segments WHERE booking_id = ?')->execute([$row['id']]);
                 save_segments($pdo, (int) $row['id'], $row['slot_date'], $fit['segments']);
@@ -401,6 +500,13 @@ function confirm_paid_bookings(array $p): array
                 ->execute([$refundId !== '' ? 'refunded' : 'refund_failed', booking_log_entry($row, ['email' => 'Pawpad server'],
                     'Paid after the hold ran out and the time was taken: ' . ($refundId !== '' ? 'refunded.' : 'REFUND FAILED, please refund in Razorpay.')), $row['id']]);
         }
+    }
+
+    // A price already typed in Today's Closing (with no payment mode yet) now only counts what is left.
+    foreach ($rows as $row) {
+        db()->prepare("UPDATE booking_closing c JOIN bookings b ON b.id = c.booking_id
+            SET c.amount = GREATEST(c.amount - b.deposit, 0)
+            WHERE c.booking_id = ? AND b.deposit_status = 'paid' AND c.mode = '' AND c.amount IS NOT NULL")->execute([$row['id']]);
     }
 
     // Calendar events and the confirmation email for what is now booked.

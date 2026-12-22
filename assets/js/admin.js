@@ -5757,6 +5757,45 @@
     return { status: c.status || "", amount: amount === null || amount === undefined ? "" : String(amount), mode: c.mode || "", reference: c.reference || "", note: c.note || "" };
   }
 
+  /** A walk-in / phone booking's payment link, on its row in Today's Closing: copy, WhatsApp, email. */
+  function RowPaymentLink({ booking, total, onNotice, onChanged }) {
+    const [copied, setCopied] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const url = booking.payment.linkUrl;
+    const digits = String(booking.customer.phone || "").replace(/\D/g, "");
+    const wa = digits ? (digits.length === 10 ? "91" + digits : digits) : "";
+    const until = booking.payment.holdUntil ? new Date(booking.payment.holdUntil).toLocaleString("en-IN", { hour: "numeric", minute: "2-digit", day: "numeric", month: "short" }) : "";
+    const message = `Hi ${booking.customer.name}, please pay ${formatRupees(total)} to confirm your Pawpad booking ${booking.ref}: ${url}`;
+    const small = { padding: "3px 8px", fontSize: "11px" };
+    const email = async () => {
+      let address = booking.customer.email || "";
+      if (!address) {
+        address = (window.prompt(`Email address for ${booking.customer.name}:`) || "").trim();
+        if (!address) return;
+      }
+      setBusy(true);
+      const r = await window.PawpadApi.call("resend_payment_link", { id: booking.id, email: address });
+      setBusy(false);
+      if (!r.ok) {
+        onNotice("⚠️ " + ((r.data && r.data.error) || "The payment link could not be emailed."));
+        if (r.data && /already been paid/.test(r.data.error || "")) onChanged();
+        return;
+      }
+      onNotice(`✓ Payment link for ${booking.ref} emailed to ${r.data.sentTo}${r.data.via === "Razorpay" ? " by Razorpay" : " from info@pawpad.in"}.`);
+      if (!booking.customer.email) onChanged();
+    };
+    return React.createElement("div", { "data-row-payment-link": booking.ref, style: { display: "flex", flexDirection: "column", gap: "4px", marginBottom: "6px" } },
+      React.createElement("span", { style: { fontSize: "11px", color: "var(--admin-gold)", fontWeight: 600 } }, `Payment link ${formatRupees(total)}${until ? ` · until ${until}` : ""}`),
+      React.createElement("span", { style: { display: "flex", gap: "4px", flexWrap: "wrap" } },
+        React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: small, onClick: () => {
+          try { navigator.clipboard.writeText(url); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch (e) {}
+        } }, copied ? "Copied ✓" : "Copy link"),
+        wa && React.createElement("a", { className: "btn-admin btn-admin-secondary", style: { ...small, textDecoration: "none" }, target: "_blank", rel: "noopener noreferrer",
+          href: `https://wa.me/${wa}?text=${encodeURIComponent(message)}` }, "Send on WhatsApp"),
+        React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: small, disabled: busy, "data-email-link": booking.ref, onClick: email }, busy ? "Sending…" : "Email Payment Link"),
+        React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: small, "data-check-payment": booking.ref, title: "Asks Razorpay whether it has been paid", onClick: onChanged }, "Check payment")));
+  }
+
   function ClosingTab({ currentUser }) {
     const [date, setDate] = useState(() => localDateString(new Date()));
     const [day, setDay] = useState(null);
@@ -5791,7 +5830,6 @@
     }, [date]);
 
     const [invoiceOpen, setInvoiceOpen] = useState(null);
-    const [depositLink, setDepositLink] = useState(null);
     // A booking's invoice changed: show it on every pet of the same booking.
     const setInvoices = (group) => setDay((prev) => prev && ({
       ...prev,
@@ -5871,11 +5909,6 @@
       ),
       notice && React.createElement("div", { className: "card", role: "status", style: { fontWeight: 600, fontSize: "14px", color: notice.startsWith("⚠️") ? "var(--admin-danger)" : "var(--admin-success)" } }, notice),
       invoiceOpen && React.createElement(InvoiceModal, { ...invoiceOpen, onClose: () => setInvoiceOpen(null), onSaved: (inv, text) => { setInvoiceOpen(null); setNotice(text); load(); } }),
-      depositLink && React.createElement("div", { className: "card", "data-section": "deposit-link", style: { display: "flex", flexDirection: "column", gap: "8px", border: "1px solid var(--admin-gold)" } },
-        React.createElement("strong", null, `Payment link for ${depositLink.ref}: ${formatRupees(depositLink.amount)}, valid until ${depositLink.expires}`),
-        React.createElement("span", { style: { fontSize: "12px", color: "var(--admin-text-muted)" } }, "Razorpay also sends it by SMS / email. The booking is confirmed (calendar and email) as soon as it is paid."),
-        React.createElement(DepositLinkActions, { url: depositLink.url, phone: depositLink.phone, message: depositLink.message }),
-        React.createElement("div", null, React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: { fontSize: "12px" }, onClick: () => setDepositLink(null) }, "Done"))),
       showWalkin && React.createElement(WalkinForm, {
         date,
         isFuture,
@@ -5883,7 +5916,6 @@
           applyDay(data);
           setShowWalkin(false);
           setNotice(`${data.warning ? "⚠️ " : "✓ "}Walk-in / phone booking ${data.added.ref} added. ${data.slotMessage}${data.warning ? ` ${data.warning}` : ""}${data.invoiceNotice ? ` ${data.invoiceNotice}` : ""}`);
-          setDepositLink(data.depositLink ? { ...data.depositLink, ref: data.added.ref } : null);
         }
       }),
       !day ? React.createElement("div", { className: "card" }, "Loading…") : React.createElement(
@@ -5933,6 +5965,8 @@
                     React.createElement("td", { style: { ...cell, fontSize: "11px", whiteSpace: "nowrap", color: st && st.startsWith("⚠️") ? "var(--admin-danger)" : "var(--admin-text-faint)" }, "data-save-state": st || "" },
                       st === "saving" ? "Saving…" : st === "saved" ? "Saved ✓" : st || ""),
                     React.createElement("td", { style: cell },
+                      b.depositStatus === "awaiting" && b.payment && b.payment.linkUrl && rows.find((x) => x.ref === b.ref && x.depositStatus === "awaiting") === b
+                        && React.createElement(RowPaymentLink, { booking: b, total: rows.filter((x) => x.ref === b.ref).reduce((sum, x) => sum + (Number(x.deposit) || 0), 0), onNotice: setNotice, onChanged: () => load() }),
                       React.createElement(InvoiceActions, { booking: b, invoice: b.invoice, canMake: f.status === "completed" && !isFuture, onOpen: setInvoiceOpen, onNotice: setNotice, onChanged: () => load() }))
                   );
                 }))
@@ -6165,9 +6199,12 @@
     );
   }
 
+  const WALKIN_EMPTY_PET = { time: "", serviceId: "", serviceTitle: "", petName: "", petType: "Dog", matted: false, amount: "" };
+
   function WalkinForm({ date, isFuture, onAdded }) {
     const packages = groomingPackages();
-    const [f, setF] = useState({ time: "", customerName: "", phone: "", email: "", petName: "", petType: "Dog", serviceId: "", serviceTitle: "", amount: "", mode: "", status: isFuture ? "" : "completed", reference: "", matted: false, depositLink: true, whatsappOptIn: false });
+    const [f, setF] = useState({ customerName: "", phone: "", email: "", mode: "", status: isFuture ? "" : "completed", reference: "", depositLink: true, whatsappOptIn: false });
+    const [pets, setPets] = useState([{ ...WALKIN_EMPTY_PET }]);
     const [error, setError] = useState("");
     const [clash, setClash] = useState("");
     const [saving, setSaving] = useState(false);
@@ -6176,6 +6213,13 @@
       setClash("");
       setF((prev) => ({ ...prev, ...patch }));
     };
+    const setPet = (i, patch) => {
+      setClash("");
+      setPets((prev) => prev.map((p, k) => (k === i ? { ...p, ...patch } : p)));
+    };
+    // A new pet starts at the same time as the one before (change it if needed).
+    const addPet = () => setPets((prev) => [...prev, { ...WALKIN_EMPTY_PET, time: prev.length ? prev[prev.length - 1].time : "", petType: prev.length ? prev[prev.length - 1].petType : "Dog" }]);
+    const removePet = (i) => setPets((prev) => prev.filter((_, k) => k !== i));
 
     // The team's time on this day, so a start time that fits can be picked with one tap.
     useEffect(() => {
@@ -6185,17 +6229,21 @@
       return () => { live = false; };
     }, [date]);
 
-    const pickService = (key) => {
+    const pickService = (i, key) => {
       const pkg = packages.find((p) => p.key === key);
-      set(pkg ? { serviceId: pkg.key, serviceTitle: pkg.title, amount: typeof pkg.priceNum === "number" ? String(pkg.priceNum) : f.amount } : { serviceId: "", serviceTitle: "" });
+      setPet(i, pkg ? { serviceId: pkg.key, serviceTitle: pkg.title, amount: typeof pkg.priceNum === "number" ? String(pkg.priceNum) : pets[i].amount } : { serviceId: "", serviceTitle: "" });
     };
+    const total = pets.reduce((sum, p) => sum + (Number(String(p.amount).replace(/,/g, "")) || 0), 0);
+    const withLink = Boolean(f.depositLink && day && day.depositsActive && f.status === "");
 
     const submit = async (e, force) => {
       if (e) e.preventDefault();
-      if (!f.time || !f.customerName.trim()) return setError("Please fill in at least the time and the customer's name.");
+      if (!f.customerName.trim()) return setError("Please fill in the customer's name.");
+      const missing = pets.findIndex((p) => !p.time);
+      if (missing >= 0) return setError(pets.length > 1 ? `Please choose the start time for pet ${missing + 1}.` : "Please choose the start time.");
       setSaving(true);
       setError("");
-      const result = await window.PawpadApi.call("add_walkin", { ...f, depositLink: Boolean(f.depositLink && day && day.depositsActive && f.status === ""), date, force: Boolean(force) });
+      const result = await window.PawpadApi.call("add_walkin", { ...f, pets, depositLink: withLink, date, force: Boolean(force) });
       setSaving(false);
       if (!result.ok) {
         if (result.data && result.data.clash) return setClash(result.data.clash);
@@ -6208,45 +6256,57 @@
     const field = (key, text, props) => React.createElement("div", { style: { minWidth: "140px", flex: 1 } },
       React.createElement("label", { style: label, htmlFor: "walkin-" + key }, text),
       React.createElement("input", { id: "walkin-" + key, className: "input-field", value: f[key], onChange: (e) => set({ [key]: e.target.value }), ...(props || {}) }));
-    const serviceId = f.serviceId || "grooming-unspecified";
+    const petField = (i, key, text, props) => React.createElement("div", { style: { minWidth: "120px", flex: 1 } },
+      React.createElement("label", { style: label, htmlFor: `walkin-${key}-${i}` }, text),
+      React.createElement("input", { id: `walkin-${key}-${i}`, className: "input-field", value: pets[i][key], onChange: (e) => setPet(i, { [key]: e.target.value }), ...(props || {}) }));
+
+    const petBlock = (p, i) => React.createElement("div", { key: i, "data-walkin-pet": i, style: { border: "1px dashed var(--admin-border)", borderRadius: "10px", padding: "12px", display: "flex", flexDirection: "column", gap: "10px" } },
+      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+        React.createElement("strong", { style: { color: "var(--admin-gold)", fontSize: "13px" } }, pets.length > 1 ? `Pet ${i + 1}` : "Pet"),
+        React.createElement("div", { style: { flex: 1 } }),
+        pets.length > 1 && React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: { padding: "3px 8px", fontSize: "11px" }, onClick: () => removePet(i), "aria-label": `Remove pet ${i + 1}` }, "Remove")),
+      React.createElement("div", { style: { display: "flex", gap: "12px", flexWrap: "wrap" } },
+        React.createElement("div", { style: { minWidth: "220px", flex: 2 } },
+          React.createElement("label", { style: label, htmlFor: `walkin-service-${i}` }, "Service"),
+          React.createElement("select", { id: `walkin-service-${i}`, className: "input-field", value: p.serviceId, onChange: (e) => pickService(i, e.target.value) },
+            React.createElement("option", { value: "" }, "Other (type below)"),
+            packages.map((x) => React.createElement("option", { key: x.key, value: x.key }, `${x.title}${x.price ? ` · ${x.price}` : ""}`)))),
+        !p.serviceId && petField(i, "serviceTitle", "Service (if other)"),
+        React.createElement("div", { style: { minWidth: "100px" } },
+          React.createElement("label", { style: label, htmlFor: `walkin-petType-${i}` }, "Pet"),
+          React.createElement("select", { id: `walkin-petType-${i}`, className: "input-field", value: p.petType, onChange: (e) => setPet(i, { petType: e.target.value }) },
+            React.createElement("option", { value: "Dog" }, "Dog"), React.createElement("option", { value: "Cat" }, "Cat"))),
+        petField(i, "petName", "Pet name"),
+        petField(i, "amount", "Amount (₹)", { inputMode: "decimal", style: { maxWidth: "120px" } })),
+      p.petType === "Dog" && p.serviceId !== "matted-dogs" && React.createElement("label", { style: { display: "flex", gap: "8px", alignItems: "center", fontSize: "13px" } },
+        React.createElement("input", { type: "checkbox", checked: p.matted, onChange: (e) => setPet(i, { matted: e.target.checked }), "aria-label": `Matted dog ${i + 1}` }),
+        "Matted dog: add Matted Dogs (+30 min for the groomer). A clash is only a warning."),
+      React.createElement("div", { "data-section": "walkin-slots" },
+        React.createElement("p", { style: { ...label, marginBottom: "6px" } }, "Start time *"),
+        !day ? React.createElement("p", { style: { fontSize: "12px", color: "var(--admin-text-muted)" } }, "Checking the team's time…")
+          : React.createElement(AdminTimeChooser, { day, serviceId: p.serviceId || "grooming-unspecified", value: p.time, onChange: (t) => setPet(i, { time: t }), idPrefix: `walkin-${i}` })));
 
     return React.createElement(
       "form",
       { className: "card", onSubmit: submit, "data-section": "walkin", style: { display: "flex", flexDirection: "column", gap: "12px" } },
       React.createElement("h3", { style: { fontFamily: "var(--font-display)", fontSize: "17px", color: "var(--admin-gold)" } }, "Add a walk-in or phone booking"),
       React.createElement("p", { style: { fontSize: "13px", color: "var(--admin-text-muted)" } },
-        "Any start time works here. The booking reserves the team's time (bather, groomer or Leena, depending on the service), so nobody can book over it online, and it is added to the info@ calendar. If it clashes, you'll be asked first."),
-      React.createElement("div", { style: { display: "flex", gap: "12px", flexWrap: "wrap" } },
-        React.createElement("div", { style: { minWidth: "220px", flex: 2 } },
-          React.createElement("label", { style: label, htmlFor: "walkin-service" }, "Service"),
-          React.createElement("select", { id: "walkin-service", className: "input-field", value: f.serviceId, onChange: (e) => pickService(e.target.value) },
-            React.createElement("option", { value: "" }, "Other (type below)"),
-            packages.map((p) => React.createElement("option", { key: p.key, value: p.key }, `${p.title}${p.price ? ` · ${p.price}` : ""}`)))),
-        !f.serviceId && field("serviceTitle", "Service (if other)"),
-        React.createElement("div", { style: { minWidth: "110px" } },
-          React.createElement("label", { style: label, htmlFor: "walkin-petType" }, "Pet"),
-          React.createElement("select", { id: "walkin-petType", className: "input-field", value: f.petType, onChange: (e) => set({ petType: e.target.value }) },
-            React.createElement("option", { value: "Dog" }, "Dog"), React.createElement("option", { value: "Cat" }, "Cat")))),
-      f.petType === "Dog" && f.serviceId !== "matted-dogs" && React.createElement("label", { style: { display: "flex", gap: "8px", alignItems: "center", fontSize: "13px" } },
-        React.createElement("input", { type: "checkbox", checked: f.matted, onChange: (e) => set({ matted: e.target.checked }), "aria-label": "Matted dog" }),
-        "Matted dog: add Matted Dogs (+30 min for the groomer). A clash is only a warning."),
-      React.createElement("div", { "data-section": "walkin-slots" },
-        React.createElement("p", { style: { ...label, marginBottom: "6px" } }, "Start time *"),
-        !day ? React.createElement("p", { style: { fontSize: "12px", color: "var(--admin-text-muted)" } }, "Checking the team's time…")
-          : React.createElement(AdminTimeChooser, { day, serviceId, value: f.time, onChange: (t) => set({ time: t }), idPrefix: "walkin" })),
+        "Any start time works here. The booking reserves the team's time (bather, groomer or Leena, depending on the service), so nobody can book over it online, and it is added to the info@ calendar. If it clashes, you'll be asked first. Several pets of one customer: use + Add another pet."),
       React.createElement("div", { style: { display: "flex", gap: "12px", flexWrap: "wrap" } },
         field("customerName", "Customer name *", { required: true }),
         field("phone", "Phone", { type: "tel" }),
-        field("email", "Email (optional)", { type: "email" }),
-        field("petName", "Pet name")),
+        field("email", "Email (optional)", { type: "email" })),
+      pets.map(petBlock),
+      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" } },
+        React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", "data-add-pet": true, onClick: addPet }, "+ Add another pet"),
+        pets.length > 1 && React.createElement("span", { style: { fontSize: "13px", fontWeight: 600 } }, `Total for ${pets.length} pets: ${formatRupees(total)}`)),
       React.createElement("label", { "data-walkin-optin": true, style: { display: "flex", gap: "8px", alignItems: "center", fontSize: "13px" } },
         React.createElement("input", { type: "checkbox", checked: f.whatsappOptIn, onChange: (e) => set({ whatsappOptIn: e.target.checked }), "aria-label": "Customer agreed to WhatsApp messages" }),
         "The customer agreed to WhatsApp messages (Leena's review request is sent after the visit)."),
       day && day.depositsActive && f.status === "" && React.createElement("label", { "data-deposit-option": true, style: { display: "flex", gap: "8px", alignItems: "center", fontSize: "13px" } },
         React.createElement("input", { type: "checkbox", checked: f.depositLink, onChange: (e) => set({ depositLink: e.target.checked }), "aria-label": "Send a payment link" }),
-        `Send a Razorpay payment link for the full price of the service. The time is held ${day.linkHours} hour${day.linkHours === 1 ? "" : "s"} and confirmed once paid.`),
+        `Make a Razorpay payment link for the full price${pets.length > 1 ? " of all the pets (one link)" : " of the service"}. It is sent only when you click Email Payment Link (or WhatsApp / copy it) on the booking row. The time is held ${day.linkHours} hour${day.linkHours === 1 ? "" : "s"} and confirmed once paid.`),
       React.createElement("div", { style: { display: "flex", gap: "12px", flexWrap: "wrap" } },
-        field("amount", "Amount (₹)", { inputMode: "decimal" }),
         React.createElement("div", { style: { minWidth: "140px" } },
           React.createElement("label", { style: label, htmlFor: "walkin-mode" }, "Payment mode"),
           React.createElement("select", { id: "walkin-mode", className: "input-field", value: f.mode, onChange: (e) => set({ mode: e.target.value }) },
@@ -6261,7 +6321,7 @@
         React.createElement("p", { style: { color: "var(--admin-danger)", fontWeight: 600, marginBottom: "8px" } }, `⚠️ This time clashes: ${clash}.`),
         React.createElement("button", { type: "button", className: "btn-admin btn-admin-danger", disabled: saving, onClick: () => submit(null, true) }, "Book anyway")),
       error && React.createElement("p", { role: "alert", style: { color: "var(--admin-danger)", fontWeight: 600, fontSize: "13px" } }, error),
-      React.createElement("div", null, React.createElement("button", { type: "submit", className: "btn-admin btn-admin-primary", disabled: saving }, saving ? "Adding…" : "Add booking"))
+      React.createElement("div", null, React.createElement("button", { type: "submit", className: "btn-admin btn-admin-primary", disabled: saving }, saving ? "Adding…" : pets.length > 1 ? `Add booking (${pets.length} pets)` : "Add booking"))
     );
   }
 

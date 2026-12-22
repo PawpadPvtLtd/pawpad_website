@@ -11,7 +11,9 @@
   // Set to "" to switch the server off and use the old browser-only behaviour.
   const API_BASE = "https://api.pawpad.in";
   const TOKEN_KEY = "pawpad_api_token";
-  const TIMEOUT_MS = 15000;
+  // Longer than the server's own waits (calendar 10 s, Razorpay, email), so the
+  // server's real answer arrives before the browser gives up.
+  const TIMEOUT_MS = 30000;
 
   function getToken() {
     try {
@@ -50,6 +52,12 @@
         signal: controller ? controller.signal : undefined
       });
       const data = await res.json().catch(() => ({}));
+      // A server error that isn't a normal answer (e.g. a PHP error page): say so plainly.
+      if (!res.ok && !(data && data.error)) {
+        data.error = res.status >= 500
+          ? `The Pawpad server had an error (HTTP ${res.status}). Please try again; if it keeps happening, the details are in error_log in cPanel (public_html/api.pawpad.in).`
+          : `The Pawpad server answered with HTTP ${res.status}.`;
+      }
       if (res.status === 401 && action !== "login") {
         setToken("");
         window.dispatchEvent(new CustomEvent("pawpad-api-unauthorized"));
@@ -57,7 +65,10 @@
       return { ok: res.ok && data.ok === true, status: res.status, data, networkError: false };
     } catch (err) {
       console.warn(`PawpadApi: could not reach the server for "${action}"`, err);
-      return { ok: false, status: 0, data: {}, networkError: true };
+      const timedOut = Boolean(err && err.name === "AbortError");
+      return { ok: false, status: 0, networkError: true, timedOut, data: { error: timedOut
+        ? "The Pawpad server took too long to answer. Please try again in a minute."
+        : "The Pawpad server could not be reached. Check the internet connection; if it is fine, open https://api.pawpad.in/index.php?action=health to see if the server is up." } };
     } finally {
       if (timer) clearTimeout(timer);
     }
