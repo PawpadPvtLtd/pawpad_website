@@ -5757,43 +5757,57 @@
     return { status: c.status || "", amount: amount === null || amount === undefined ? "" : String(amount), mode: c.mode || "", reference: c.reference || "", note: c.note || "" };
   }
 
-  /** A walk-in / phone booking's payment link, on its row in Today's Closing: copy, WhatsApp, email. */
-  function RowPaymentLink({ booking, total, onNotice, onChanged }) {
+  /** A walk-in / phone booking's payment link: a strip under its rows in Today's Closing (copy, WhatsApp, email, check). */
+  function RowPaymentLink({ booking, pets, total, onNotice, onChanged }) {
     const [copied, setCopied] = useState(false);
-    const [busy, setBusy] = useState(false);
+    const [busy, setBusy] = useState("");
     const url = booking.payment.linkUrl;
     const digits = String(booking.customer.phone || "").replace(/\D/g, "");
     const wa = digits ? (digits.length === 10 ? "91" + digits : digits) : "";
     const until = booking.payment.holdUntil ? new Date(booking.payment.holdUntil).toLocaleString("en-IN", { hour: "numeric", minute: "2-digit", day: "numeric", month: "short" }) : "";
+    const count = (pets || [booking]).length;
     const message = `Hi ${booking.customer.name}, please pay ${formatRupees(total)} to confirm your Pawpad booking ${booking.ref}: ${url}`;
-    const small = { padding: "3px 8px", fontSize: "11px" };
+    const btn = { padding: "6px 12px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: "6px", textDecoration: "none" };
     const email = async () => {
       let address = booking.customer.email || "";
       if (!address) {
         address = (window.prompt(`Email address for ${booking.customer.name}:`) || "").trim();
         if (!address) return;
       }
-      setBusy(true);
+      setBusy("email");
       const r = await window.PawpadApi.call("resend_payment_link", { id: booking.id, email: address });
-      setBusy(false);
+      setBusy("");
       if (!r.ok) {
         onNotice("⚠️ " + ((r.data && r.data.error) || "The payment link could not be emailed."));
         if (r.data && /already been paid/.test(r.data.error || "")) onChanged();
         return;
       }
-      onNotice(`✓ Payment link for ${booking.ref} emailed to ${r.data.sentTo}${r.data.via === "Razorpay" ? " by Razorpay" : " from info@pawpad.in"}.`);
+      onNotice(`✓ Payment link for ${booking.ref} emailed to ${r.data.sentTo} (from info@pawpad.in).`);
       if (!booking.customer.email) onChanged();
     };
-    return React.createElement("div", { "data-row-payment-link": booking.ref, style: { display: "flex", flexDirection: "column", gap: "4px", marginBottom: "6px" } },
-      React.createElement("span", { style: { fontSize: "11px", color: "var(--admin-gold)", fontWeight: 600 } }, `Payment link ${formatRupees(total)}${until ? ` · until ${until}` : ""}`),
-      React.createElement("span", { style: { display: "flex", gap: "4px", flexWrap: "wrap" } },
-        React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: small, onClick: () => {
+    const check = async () => {
+      setBusy("check");
+      await onChanged();
+      setBusy("");
+    };
+    return React.createElement("div", { "data-row-payment-link": booking.ref, style: {
+      display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap", padding: "10px 14px", borderRadius: "10px",
+      background: "rgba(176, 138, 79, 0.08)", border: "1px solid rgba(176, 138, 79, 0.35)" } },
+      React.createElement("div", { style: { flex: "1 1 260px", minWidth: 0 } },
+        React.createElement("div", { style: { fontWeight: 700, fontSize: "13px", color: "var(--admin-gold)" } },
+          `💳 Waiting for payment · ${formatRupees(total)}`),
+        React.createElement("div", { style: { fontSize: "12px", color: "var(--admin-text-muted)", marginTop: "2px" } },
+          `Razorpay link for ${booking.ref}${count > 1 ? ` (all ${count} pets)` : ""}${until ? ` · valid until ${until}` : ""} · not sent automatically`)),
+      React.createElement("div", { style: { display: "flex", gap: "8px", flexWrap: "wrap" } },
+        React.createElement("button", { type: "button", className: "btn-admin btn-admin-primary", style: btn, disabled: busy === "email", "data-email-link": booking.ref, onClick: email },
+          busy === "email" ? "Sending…" : "✉️ Email Payment Link"),
+        wa && React.createElement("a", { className: "btn-admin btn-admin-secondary", style: btn, target: "_blank", rel: "noopener noreferrer",
+          href: `https://wa.me/${wa}?text=${encodeURIComponent(message)}` }, "WhatsApp"),
+        React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: btn, onClick: () => {
           try { navigator.clipboard.writeText(url); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch (e) {}
         } }, copied ? "Copied ✓" : "Copy link"),
-        wa && React.createElement("a", { className: "btn-admin btn-admin-secondary", style: { ...small, textDecoration: "none" }, target: "_blank", rel: "noopener noreferrer",
-          href: `https://wa.me/${wa}?text=${encodeURIComponent(message)}` }, "Send on WhatsApp"),
-        React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: small, disabled: busy, "data-email-link": booking.ref, onClick: email }, busy ? "Sending…" : "Email Payment Link"),
-        React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: small, "data-check-payment": booking.ref, title: "Asks Razorpay whether it has been paid", onClick: onChanged }, "Check payment")));
+        React.createElement("button", { type: "button", className: "btn-admin btn-admin-secondary", style: btn, disabled: busy === "check", "data-check-payment": booking.ref, title: "Asks Razorpay whether it has been paid", onClick: check },
+          busy === "check" ? "Checking…" : "↻ Check payment")));
   }
 
   function ClosingTab({ currentUser }) {
@@ -5938,7 +5952,12 @@
                 React.createElement("tbody", null, rows.map((b) => {
                   const f = forms[b.id] || closingForm(b);
                   const st = saveState[b.id];
-                  return React.createElement(
+                  // Pets of one booking share one invoice and one payment link.
+                  const group = rows.filter((x) => x.ref === b.ref);
+                  const isFirst = group[0] === b;
+                  const isLast = group[group.length - 1] === b;
+                  const linkRow = group.find((x) => x.depositStatus === "awaiting" && x.payment && x.payment.linkUrl);
+                  return [React.createElement(
                     "tr",
                     { key: b.id, "data-closing": b.ref, style: { background: !f.status && !isFuture ? "rgba(220, 80, 60, 0.06)" : "transparent" } },
                     React.createElement("td", { style: { ...cell, fontWeight: 600, whiteSpace: "nowrap" } }, formatSlotTime(b.time)),
@@ -5965,10 +5984,12 @@
                     React.createElement("td", { style: { ...cell, fontSize: "11px", whiteSpace: "nowrap", color: st && st.startsWith("⚠️") ? "var(--admin-danger)" : "var(--admin-text-faint)" }, "data-save-state": st || "" },
                       st === "saving" ? "Saving…" : st === "saved" ? "Saved ✓" : st || ""),
                     React.createElement("td", { style: cell },
-                      b.depositStatus === "awaiting" && b.payment && b.payment.linkUrl && rows.find((x) => x.ref === b.ref && x.depositStatus === "awaiting") === b
-                        && React.createElement(RowPaymentLink, { booking: b, total: rows.filter((x) => x.ref === b.ref).reduce((sum, x) => sum + (Number(x.deposit) || 0), 0), onNotice: setNotice, onChanged: () => load() }),
-                      React.createElement(InvoiceActions, { booking: b, invoice: b.invoice, canMake: f.status === "completed" && !isFuture, onOpen: setInvoiceOpen, onNotice: setNotice, onChanged: () => load() }))
-                  );
+                      isFirst
+                        ? React.createElement(InvoiceActions, { booking: b, invoice: b.invoice, canMake: !isFuture && group.some((x) => (forms[x.id] || closingForm(x)).status === "completed"), onOpen: setInvoiceOpen, onNotice: setNotice, onChanged: () => load() })
+                        : React.createElement("span", { "data-same-invoice": b.ref, style: { fontSize: "11px", color: "var(--admin-text-faint)" } }, `One invoice for all ${group.length} pets (on ${group[0].pet.name || "the first pet"}'s row)`))
+                  ), isLast && linkRow && React.createElement("tr", { key: `link-${b.ref}` },
+                    React.createElement("td", { colSpan: 9, style: { padding: "0 6px 12px" } },
+                      React.createElement(RowPaymentLink, { booking: linkRow, pets: group, total: group.reduce((sum, x) => sum + (Number(x.deposit) || 0), 0), onNotice: setNotice, onChanged: () => load() })))];
                 }))
               )
             ),
