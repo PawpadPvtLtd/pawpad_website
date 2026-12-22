@@ -28,8 +28,8 @@ of the service online when they book.
   start time and Matted tick, and gets its own row; they share one booking reference, **one
   payment link for the total** and one invoice. Keep **Make a Razorpay payment link** ticked.
   The link is **not sent automatically**. On the booking row, next to Make invoice, use
-  **Email Payment Link** (Razorpay emails it; if the booking has no email you're asked for one
-  and it goes from info@), **Send on WhatsApp** or **Copy link**. The time is held for **2 hours**
+  **Email Payment Link** (sent from info@pawpad.in; if the booking has no email you're asked
+  for one), **WhatsApp** or **Copy link**. The time is held for **2 hours**
   (never past the first appointment). The buttons sit in a "Waiting for payment" strip under the
   booking's rows; the email comes from info@pawpad.in with the link and each pet. Once paid, the booking is confirmed: calendar event, and
   email if there is an address.
